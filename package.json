@@ -14,12 +14,14 @@
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:report": "playwright show-report",
-    "availability": "node --env-file-if-exists=.env scripts/parse-availability.js"
+    "availability": "node --env-file-if-exists=.env scripts/parse-availability.js",
+    "ai:example": "node --env-file=.env.local index.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.23.0",
     "@fontsource-variable/onest": "^5.3.2",
     "@libsql/client": "^0.18.0",
+    "ai": "^7.1.15",
     "jsqr": "^1.4.0",
     "qrcode-generator": "^1.4.4"
   },
