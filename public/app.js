@@ -492,24 +492,30 @@ const timesLine = t => [t.ok && `${t.ok} read`, t.assumed && `${t.assumed} read 
 
 function importDialog() {
   const eventId = S.ev.event.id;
-  let file = null, fields = [], status = 'pending', check = null, asked = null, why = '';
+  let file = null, fields = [], status = 'pending', check = null, asked = null, why = '', failed = 0, reading = '', notes = S.ev.event.aiNotes, saved = notes, open = !!notes;
   const reads = new Map(); // availability text → what was read from it
+  const question = () => file.headers[fields.indexOf('availability')] || '';
+  const forget = () => { reads.clear(); why = ''; reading = ''; };
+  // Notes typed but not used yet would be lost, so the import waits for "Read again".
+  const ready = () => { $('[data-go]', step).disabled = !check?.added || notes !== saved; };
   const d = openDialog(html`<button class="x" data-x aria-label="Close">${icon('x')}</button><h2>Import volunteers</h2>
     <label>CSV file<input type="file" accept=".csv,.tsv,.txt,text/csv"></label>
     <p class="hint">From Google Forms, Sheets or Excel: download or save the list as CSV. The first row must hold the column names.</p>
     <p class="error" role="alert"></p><div data-step></div>`);
   const step = $('[data-step]', d), err = $('.error', d);
   const people = () => toPeople(file.headers, file.rows, fields);
-  const send = dryRun => api('POST', `/events/${eventId}/import`, { rows: people(), status, dryRun, tz: TZ });
-  /** Sends the distinct availability texts not read yet, a few at a time. Only the texts leave this page. */
+  const send = dryRun => api('POST', `/events/${eventId}/import`, { rows: people(), status, dryRun, tz: TZ, reading, question: question() });
+  /** Sends the distinct availability texts not read yet, a few at a time. Names and contact details are not sent. */
   async function readAll(me, box) {
-    const texts = [...new Set(people().map(x => x.availability.trim()).filter(Boolean))].filter(t => !reads.has(t));
+    const texts = [...new Set(people().map(x => x.availability.trim()).filter(Boolean))].filter(t => t.length <= 1000 && !reads.has(t));
+    failed = 0;
     for (let i = 0; i < texts.length && !why; i += 6) {
       if (me !== asked) return;
       box.innerHTML = html`<p class="calm">${icon('clock', 18)} Reading when people can help: ${i} of ${texts.length} different answers…</p>`;
       try {
-        const r = await api('POST', `/events/${eventId}/availability`, { texts: texts.slice(i, i + 6), tz: TZ });
-        if (!r.reader) why = r.why;
+        const r = await api('POST', `/events/${eventId}/availability`, { texts: texts.slice(i, i + 6), tz: TZ, question: question() });
+        if (me !== asked) return;
+        if (!r.reader) { why = r.why; const box = $('.ai-notes', step); if (box) box.hidden = true; } else { reading = r.reading; failed += r.failed; }
         for (const x of r.results) if (x.status) reads.set(x.text, x);
       } catch (e) { why = e.message; }
     }
@@ -540,15 +546,20 @@ function importDialog() {
         ${r.unknownPosts.length ? html`<p class="hint">These posts do not exist in this event, so they are kept in the notes: ${r.unknownPosts.join(', ')}.</p>` : ''}
         ${any ? html`<p>When they can help: ${timesLine(t)}.</p>${reads.size ? understood() : ''}` : ''}
         ${why ? html`<p class="hint">${why} You will be asked to check their availability when you schedule them, until you set exact times.</p>` : ''}
+        ${failed && !why ? html`<p class="hint">${plural(failed, 'answer')} could not be read right now. Press “Read again” to retry.</p>` : ''}
         ${r.skipped.length ? html`<details><summary>See skipped rows</summary><ul class="roster">${r.skipped.map(s => html`<li><div class="who col"><b>Row ${s.line}, ${s.name || 'no name'}</b><span class="hint">${s.reason}</span></div></li>`)}</ul></details>` : ''}`;
       go.textContent = `Import ${plural(r.added, 'volunteer')}`;
-      go.disabled = !r.added;
+      ready();
     } catch (e) { if (me === asked) err.textContent = e.message; }
   };
   const draw = () => {
     step.innerHTML = html`<h3>Columns</h3><ul class="roster map">${file.headers.map((h, i) => html`<li><label for="col${i}">${h || `Column ${i + 1}`}</label>
       <select id="col${i}" data-col="${i}"><option value="">Do not import</option>${Object.entries(FIELDS).map(([k, l]) => html`<option value="${k}" ${fields[i] === k ? 'selected' : ''}>${l}</option>`)}</select></li>`)}</ul>
       <label>Add them as<select data-status><option value="pending" ${status === 'pending' ? 'selected' : ''}>To review</option><option value="approved" ${status === 'approved' ? 'selected' : ''}>Approved, ready to schedule</option></select></label>
+      ${fields.includes('availability') ? html`<details class="ai-notes" ${open ? 'open' : ''}><summary>Help the AI understand this list</summary>
+        <label>What should it know?<textarea data-notes rows="4" maxlength="1500" placeholder="For example: S1 is Saturday 8 to 12, S2 is Saturday 12 to 18. Morning means 9 to 13.">${notes}</textarea></label>
+        <p class="hint">Explain codes, shift names or your own words. It already knows the event days, the shifts and the column name. Do not write names or contact details.</p>
+        <button data-read>${icon('repeat-2', 18)}Read again</button></details>` : ''}
       <div data-check aria-live="polite"></div><div class="row end"><button class="primary" data-go disabled>Import</button></div>`;
     preview();
   };
@@ -566,17 +577,29 @@ function importDialog() {
         if (!head || !rows.length) throw new Error('This file has no rows below the column names.');
         file = { headers: head.cells, rows };
         fields = guessFields(head.cells);
+        forget();
         draw();
       } catch (x) { err.textContent = x.message; }
     } else if (t.dataset.col) {
       // Each field comes from one column, except notes, which can combine several.
       if (t.value && t.value !== 'notes') fields = fields.map(x => (x === t.value ? '' : x));
+      const before = question();
       fields[t.dataset.col] = t.value;
+      if (question() !== before) forget();
       draw();
       $(`#${t.id}`, d).focus();
     } else if (t.matches('[data-status]')) status = t.value;
   });
+  d.addEventListener('input', e => { if (e.target.matches('[data-notes]')) { notes = e.target.value; ready(); } });
+  d.addEventListener('toggle', e => { if (e.target.matches('.ai-notes')) open = e.target.open; }, true);
   d.addEventListener('click', async e => {
+    const again = e.target.closest('[data-read]');
+    if (again) {
+      again.disabled = true; err.textContent = '';
+      try { await api('POST', `/events/${eventId}/ai-notes`, { notes }); saved = notes = notes.trim(); forget(); await preview(); } catch (x) { err.textContent = x.message; }
+      again.disabled = false;
+      return;
+    }
     if (!e.target.matches('[data-go]') || !check) return;
     e.target.disabled = true;
     try {

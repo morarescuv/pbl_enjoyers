@@ -14,7 +14,7 @@
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "test:e2e:report": "playwright show-report",
-    "availability": "node scripts/parse-availability.js"
+    "availability": "node --env-file-if-exists=.env scripts/parse-availability.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.23.0",

@@ -3,6 +3,7 @@ data/
 dist/
 .vercel/
 .env*
+!.env.example
 .claude/
 test-results/
 playwright-report/

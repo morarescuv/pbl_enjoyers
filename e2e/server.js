@@ -11,8 +11,8 @@ const realNow = Date.now;
 Date.now = () => realNow() + offset;
 
 const port = Number(process.env.E2E_PORT) || 3210;
-// A stand-in for Claude, so browser tests never call the API: "depinde" needs a look, anything else is every event day.
-const readAvailability = async (text, ev) => (/depinde/i.test(text)
+// A stand-in for the AI, so browser tests never call one: "depinde" needs a look unless the notes explain it, anything else is every event day.
+const readAvailability = async (text, ev) => (/depinde/i.test(text) && !/depinde/i.test(ev.about?.notes)
   ? { status: 'needs_review', slots: [], note: 'Says it depends.' }
   : { status: 'ok', note: '', slots: ev.days.map(day => ({ day, start: ev.open[0], end: ev.open[1] })) });
 const server = createApp(openDb(':memory:'), { readAvailability });

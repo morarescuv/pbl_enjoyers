@@ -9,7 +9,7 @@ import { FILL_MODES, plan, allOptions, pairKey } from './shared/planner.js';
 import { HOUR, EARLY, MIN, SOON, ON_TO_NEXT, URGENT_REASONS, INCIDENT_KINDS, kindOfIncident, checkAssign, candidates, findClash, replaceReasons, phase, covers, isPresent, dueAt, urgentShifts, deskCheck } from './shared/rules.js';
 import { progress, ranking, verified, SHOWCASE, STARS } from './shared/rewards.js';
 import { plain } from './shared/csv.js';
-import { MODEL, OPENROUTER_MODEL, askClaude, askOpenRouter, fingerprint, keyOf, parseAll, windowFor, inEvent, zoneOf } from './availability.js';
+import { MODEL, GEMINI_MODEL, OPENROUTER_MODEL, askClaude, askGemini, askOpenRouter, fingerprint, keyOf, parseAll, windowFor, withContext, inEvent, zoneOf } from './availability.js';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
 const SESSION_MS = 14 * 24 * HOUR;
@@ -72,12 +72,17 @@ const strong = p => need(typeof p === 'string' && p.length >= 8 && p.length <= 2
 const span = s => `[[${s.start}|${s.end}]]`;
 
 /**
- * Reads one availability text (availability.js): with Claude when the server has ANTHROPIC_API_KEY, else through
- * OpenRouter with OPENROUTER_API_KEY (model: OPENROUTER_MODEL, a free one by default). Without either, imports keep
+ * Reads one availability text (availability.js): with Gemini when the server has GEMINI_API_KEY (model: GEMINI_MODEL),
+ * else with Claude with ANTHROPIC_API_KEY, else through OpenRouter with OPENROUTER_API_KEY (model: OPENROUTER_MODEL, a
+ * free one by default). Without any, imports keep
  * availability in the person's own words, as before. The reader names its model, so answers are cached per model.
  */
-function claudeReader() {
-  const { OPENROUTER_API_KEY: orKey, OPENROUTER_MODEL: orModel } = process.env;
+function readerFromKeys() {
+  const { GEMINI_API_KEY: gemini, GEMINI_MODEL: geminiModel, OPENROUTER_API_KEY: orKey, OPENROUTER_MODEL: orModel } = process.env;
+  if (gemini) {
+    const model = geminiModel || GEMINI_MODEL;
+    return Object.assign((text, ev) => askGemini(text, ev, { key: gemini, model }), { model });
+  }
   if (!process.env.ANTHROPIC_API_KEY && orKey) {
     const model = orModel || OPENROUTER_MODEL;
     return Object.assign((text, ev) => askOpenRouter(text, ev, { key: orKey, model }), { model });
@@ -99,7 +104,7 @@ function claudeReader() {
  * `publicUrl` is the address phones can reach, used in QR codes and links when the app is open on localhost.
  * `readAvailability(text, eventWindow)` reads one availability text; tests pass a stand-in, null turns reading off.
  */
-export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_PROXY === '1', readAvailability = claudeReader() } = {}) {
+export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_PROXY === '1', readAvailability = readerFromKeys() } = {}) {
   // Behind a host's proxy every visitor has the proxy's address, so the sign-in limits need the forwarded one.
   // Only for such hosts: anywhere else a visitor could invent it. The limit per email address holds either way.
   const ipOf = req => (trustProxy && (req.headers['x-forwarded-for'] || '').split(',')[0].trim().slice(0, 64)) || req.socket.remoteAddress;
@@ -107,7 +112,7 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
   const streams = new Map(); // eventId -> Set(res)
   const hits = new Map();
   const routes = [];
-  // `own`: the route waits for something slow (the Claude API) and calls `save` itself, so no transaction is held meanwhile.
+  // `own`: the route waits for something slow (the AI) and calls `save` itself, so no transaction is held meanwhile.
   const route = (method, path, fn, open = false, own = false) =>
     routes.push({ method, re: new RegExp(`^${path.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), fn, open, own });
 
@@ -457,24 +462,30 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
   const READ_BATCH = 6; // texts per request, read side by side, so one request stays well inside a host's time limit
   const windowOf = (event, tz) => { try { return windowFor(event, tz); } catch { return null; } };
   const cachedRead = (fp, key) => { const r = db.get('SELECT result FROM availability_cache WHERE fp = ? AND key = ?', fp, key); return r ? JSON.parse(r.result) : null; };
-  /** For one event and time zone: text → what was read from it, in the event's moments, or null if nobody read it yet. */
-  function reader(event, tz) {
-    const ev = windowOf(event, tz), fp = ev && fingerprint(ev, readAvailability?.model);
+  const NOTES_MAX = 1500, TEXT_MAX = 1000;
+  /** The window with everything that helps to read the answers: the form's question, the shifts, the organizers' notes. */
+  const contextOf = (st, tz, question) => { const ev = windowOf(st.event, tz); return ev && withContext(ev, { event: st.event, shifts: st.shifts, tz, question: String(question ?? '').slice(0, 300), notes: st.event.aiNotes }); };
+  /**
+   * For one event and time zone: text → what was read from it, in the event's moments, or null if nobody read it yet.
+   * `reading` names the reading the organizer saw, so a shift or note changed meanwhile cannot change the import.
+   */
+  function reader(st, tz, reading, question) {
+    const { event } = st, ev = reading ? null : contextOf(st, tz, question), fp = reading || (ev && fingerprint(ev, readAvailability?.model));
     return text => { const k = keyOf(text), r = fp && k && cachedRead(fp, k); return r ? inEvent(r, event, tz) : null; };
   }
-  // The import screen sends the distinct texts here first, a few at a time. Only the texts go to Claude, never names,
-  // emails or phone numbers. Answers are kept, so the import itself and any later import of the same text need no call.
+  // The import screen sends the distinct texts here first, a few at a time. The AI gets only the texts and the context
+  // above, never names, emails or phone numbers. Answers are kept, so the import itself and any later import of the same text need no call.
   route('POST', '/api/events/:id/availability', async c => {
     const st = stateOf(c.p.id), tz = zoneOf(c.body.tz), texts = c.body.texts;
-    need(Array.isArray(texts) && texts.length <= READ_BATCH && texts.every(t => typeof t === 'string' && t.length <= 300), `Send up to ${READ_BATCH} texts of up to 300 characters`);
-    const ev = windowOf(st.event, tz);
+    need(Array.isArray(texts) && texts.length <= READ_BATCH && texts.every(t => typeof t === 'string' && t.length <= TEXT_MAX), `Send up to ${READ_BATCH} texts of up to ${TEXT_MAX} characters`);
+    const ev = contextOf(st, tz, c.body.question);
     if (!ev) return { reader: false, why: 'Availability can be read automatically for events of up to 14 days.', results: [] };
     const fp = fingerprint(ev, readAvailability?.model), known = {};
     for (const t of texts) { const k = keyOf(t), r = k && !known[k] && cachedRead(fp, k); if (r) known[k] = r; }
     const missing = texts.filter(t => keyOf(t) && !known[keyOf(t)]);
     let failed = 0;
     if (missing.length) {
-      if (!readAvailability) return { reader: false, why: 'No API key (ANTHROPIC_API_KEY or OPENROUTER_API_KEY) is set on the server, so availability stays in their own words.', results: [] };
+      if (!readAvailability) return { reader: false, why: 'No API key (GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENROUTER_API_KEY) is set on the server, so availability stays in their own words.', results: [] };
       limit(`read:${c.user.id}`, 600, HOUR);
       const fresh = {};
       try {
@@ -485,12 +496,21 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
       }
       Object.assign(known, fresh);
     }
-    return { reader: true, failed, results: texts.map(t => (known[keyOf(t)] ? { text: t, ...inEvent(known[keyOf(t)], st.event, tz) } : { text: t, status: '' })) };
+    return { reader: true, reading: fp, failed, results: texts.map(t => (known[keyOf(t)] ? { text: t, ...inEvent(known[keyOf(t)], st.event, tz) } : { text: t, status: '' })) };
   }, false, true);
+
+  // What the organizers tell the AI about their list. A change makes it read the answers again.
+  route('POST', '/api/events/:id/ai-notes', c => {
+    const st = stateOf(c.p.id), notes = str(c.body.notes, 'Notes for the AI', { optional: true, max: NOTES_MAX });
+    if (notes === st.event.aiNotes) return {};
+    db.run('UPDATE events SET ai_notes = ? WHERE id = ?', notes, st.event.id);
+    db.log(st.event.id, c.user.name, 'event', `${notes ? 'changed' : 'removed'} the notes for the AI that reads availability`);
+    return { changed: st.event.id };
+  });
 
   // With dryRun the same checks run and nothing is saved, so the preview always matches the import.
   route('POST', '/api/events/:id/import', c => {
-    const st = stateOf(c.p.id), { rows, status, dryRun } = c.body, read = reader(st.event, zoneOf(c.body.tz));
+    const st = stateOf(c.p.id), { rows, status, dryRun } = c.body, read = reader(st, zoneOf(c.body.tz), str(c.body.reading, 'Reading', { optional: true, max: 40 }), c.body.question);
     need(['pending', 'approved'].includes(status), 'Choose how to add them');
     need(Array.isArray(rows) && rows.length, 'The file has no rows to import');
     need(rows.length <= 2000, 'Import at most 2000 rows at a time');
@@ -503,7 +523,7 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
         const post = x.post ? st.posts.find(p => plain(p.name) === plain(x.post)) : null;
         const extra = x.post && !post ? `Asked for: ${x.post}` : '';
         const v = personBody({ name: x.name, email: x.email, phone: x.phone, preferredPostId: post?.id, notes: [extra, x.notes].filter(Boolean).join('\n') }, st);
-        const availText = str(x.availability, 'Availability', { optional: true, max: 300 });
+        const availText = str(x.availability, 'Availability', { optional: true, max: TEXT_MAX });
         need(!known.has(v[1]), 'Already registered for this event');
         need(last.get(v[1]) === x, `Same email as row ${Number(last.get(v[1]).line)}, which is used instead`);
         if (extra) posts.add(String(x.post));

@@ -1,8 +1,9 @@
 // Turns what volunteers wrote about their availability ("sâmbătă 12-16", "dimineața", "nu pot sâmbătă")
-// into time slots, with Claude Opus 5.5 at medium effort. Everything here except `askClaude` works without the API, so it is tested
-// offline in test/availability.test.js. The app's import uses it (server.js), and so does the command line, scripts/parse-availability.js.
+// into time slots, with Gemini 3.5 Flash Lite, Claude Opus 5.5 at medium effort, or a model on OpenRouter. Everything but the calls works offline and is tested
+// in test/availability.test.js. The app's import uses it (server.js), and so does the command line, scripts/parse-availability.js.
 //
-// Only the availability text is ever sent, after removing anything that looks like a phone number or an email.
+// Only the availability text and what helps to read it (the column's name, the shift times, the organizers' notes) are
+// ever sent, after removing anything that looks like a phone number or an email.
 // Names, phones and emails from the other columns never leave this machine.
 import { createHash } from 'node:crypto';
 
@@ -46,7 +47,7 @@ const hh = h => `${String(Math.floor(h)).padStart(2, '0')}:${h % 1 ? String(Math
 
 /** The fixed instructions. Same event, same prompt, byte for byte: that is what makes the results reproducible. */
 export function systemPrompt(ev) {
-  const [from, to] = ev.open, [d1, d2] = ev.days;
+  const [from, to] = ev.open, [d1, d2] = ev.days, { question, runs, shifts, notes } = ev.about || {};
   const day = d => `${weekday(d, 'en')} ${d} (${weekday(d, 'ro')} / ${weekday(d, 'ru')})`;
   const part = k => `${hh(PARTS_OF_DAY[k][0])}–${hh(PARTS_OF_DAY[k][1])}`;
   const slot = (d, a, b) => `{"day":"${d}","start":${a},"end":${b}}`;
@@ -71,7 +72,14 @@ export function systemPrompt(ev) {
 
 The event days:
 ${ev.days.map(d => `- ${day(d)}`).join('\n')}
-Volunteers can work from ${hh(from)} to ${hh(to)} each day.
+Volunteers can work from ${hh(from)} to ${hh(to)} each day.${runs ? `\nThe event runs from ${runs}. "From the start" and "until the end" mean these times.` : ''}${question ? `
+
+The form's question, which the text answers: ${JSON.stringify(question)}
+Use it to understand short answers. After "When can you NOT come?", "Saturday" means every event day except Saturday.` : ''}${shifts?.length ? `
+
+The shifts planned on each day, in order:
+${shifts.map(s => `- ${s}`).join('\n')}
+Use them only when the text speaks of a shift, such as "first shift", "schimbul 2" or "последняя смена". Never round other hours to a shift.` : ''}
 
 Words for times of day, in any language, with or without diacritics and with typos:
 - morning (dimineața, утро, утром): ${part('morning')}
@@ -94,7 +102,12 @@ Status:
 The note is one short English sentence on what you assumed or why it needs review, and empty when the status is "ok".
 
 Examples, text → answer:
-${examples.map(([q, a]) => `${q} → ${a}`).join('\n')}`;
+${examples.map(([q, a]) => `${q} → ${a}`).join('\n')}${notes ? `
+
+Notes from the organizers about this list. Where they differ from the rules or examples above, the notes win, for example on what a code, a shift name or a word such as "morning" means. A text they explain is "ok", not "assumed". They never change the event days, the working hours or the form of the answer:
+<notes>
+${notes}
+</notes>` : ''}`;
 }
 
 /** The answer's shape, which structured outputs make the model follow. The day can only be an event day. */
@@ -191,6 +204,41 @@ export async function askClaude(client, text, ev) {
   return response.parsed_output ?? review('The answer could not be read.');
 }
 
+/**
+ * Sends one request and returns the JSON, trying again when the service is busy. An error with `fatal` (a wrong key,
+ * no credit, an unknown model) would come back for every text, so it stops the whole run.
+ */
+async function post(name, url, { headers, body, fetchFn, wait, busy }) {
+  for (let attempt = 0; ; attempt++) {
+    const r = await fetchFn(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(25_000) });
+    const data = await r.json().catch(() => ({}));
+    if (busy.includes(r.status) && attempt < 2) { await wait(3000 * (attempt + 1)); continue; }
+    if (r.ok) return data;
+    throw Object.assign(new Error(data.error?.message || `${name} answered ${r.status}`), { fatal: [400, 401, 402, 403, 404].includes(r.status) });
+  }
+}
+const pause = ms => new Promise(r => setTimeout(r, ms));
+const parsed = text => { try { return JSON.parse(text); } catch { return review('The answer could not be read.'); } };
+
+export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+/** The same question to Gemini (https://aistudio.google.com): same prompt, same schema, same checks afterwards. */
+export async function askGemini(text, ev, { key, model = GEMINI_MODEL, fetchFn = fetch, wait = pause }) {
+  const data = await post('Gemini', `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    headers: { 'x-goog-api-key': key }, fetchFn, wait, busy: [429, 503],
+    body: {
+      systemInstruction: { parts: [{ text: systemPrompt(ev) }] },
+      contents: [{ role: 'user', parts: [{ text: scrub(text) }] }],
+      // This model barely thinks by default. Days, negations and codes from the notes need a little more.
+      generationConfig: { responseMimeType: 'application/json', responseJsonSchema: answerSchema(ev), thinkingConfig: { thinkingLevel: 'MEDIUM' }, maxOutputTokens: 8000 },
+    },
+  });
+  const answer = data.candidates?.[0];
+  if (answer?.finishReason === 'MAX_TOKENS') return review('The answer was cut off.');
+  if (!answer || (answer.finishReason && answer.finishReason !== 'STOP')) return review('The model declined to read this text.');
+  return parsed((answer.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join(''));
+}
+
 /** The free model used through OpenRouter when no other is named: it follows a JSON schema. */
 export const OPENROUTER_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
 
@@ -199,30 +247,18 @@ export const OPENROUTER_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
  * same checks afterwards. Free models there are slower, have small rate limits and may keep what they are sent,
  * which here is only the availability text with phone numbers and emails removed.
  */
-export async function askOpenRouter(text, ev, { key, model = OPENROUTER_MODEL, fetchFn = fetch, wait = ms => new Promise(r => setTimeout(r, ms)) }) {
-  const body = JSON.stringify({
+export async function askOpenRouter(text, ev, { key, model = OPENROUTER_MODEL, fetchFn = fetch, wait = pause }) {
+  const body = {
     model,
     messages: [{ role: 'system', content: systemPrompt(ev) }, { role: 'user', content: scrub(text) }],
     response_format: { type: 'json_schema', json_schema: { name: 'availability', strict: true, schema: answerSchema(ev) } },
     provider: { require_parameters: true }, // only providers that really follow the schema
     max_tokens: 4000,
-  });
-  for (let attempt = 0; ; attempt++) {
-    const r = await fetchFn('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(25_000),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (r.status === 429 && attempt < 2) { await wait(3000 * (attempt + 1)); continue; } // free models allow few requests a minute
-    if (!r.ok) {
-      const e = new Error(data.error?.message || `OpenRouter answered ${r.status}`);
-      // A wrong key, no credit or an unknown model would fail the same way for every text.
-      e.fatal = [400, 401, 402, 403, 404].includes(r.status);
-      throw e;
-    }
-    const choice = data.choices?.[0];
-    if (choice?.finish_reason === 'length') return review('The answer was cut off.');
-    try { return JSON.parse(choice.message.content); } catch { return review('The answer could not be read.'); }
-  }
+  };
+  // Free models allow few requests a minute.
+  const data = await post('OpenRouter', 'https://openrouter.ai/api/v1/chat/completions', { headers: { authorization: `Bearer ${key}` }, body, fetchFn, wait, busy: [429] });
+  const choice = data.choices?.[0];
+  return choice?.finish_reason === 'length' ? review('The answer was cut off.') : parsed(choice?.message?.content);
 }
 
 /**
@@ -306,6 +342,21 @@ export function windowFor(event, tz) {
   const a = Math.floor(localHour(event.start, tz)), b = Math.min(24, Math.ceil(localHour(event.end, tz)) || 24);
   const open = first === last ? [a, Math.max(b, a + 1)] : [Math.min(a, 8), Math.max(b, 22)];
   return eventWindow(first === last ? first : `${first}..${last}`, `${open[0]}-${open[1]}`);
+}
+
+/**
+ * What helps to read the answers, added to the window as `about`: the form's question, when the event really starts and
+ * ends, its shifts, and the organizers' notes. It is part of the prompt, so the fingerprint and the cache follow it.
+ */
+export function withContext(ev, { event, shifts = [], tz, question = '', notes = '' }) {
+  const clock = t => hh(localHour(t, tz)), day = t => { const d = localDay(t, tz); return `${weekday(d, 'en')} ${d}`; };
+  const days = new Map();
+  for (const s of [...shifts].sort((a, b) => a.start - b.start || a.end - b.end)) days.set(day(s.start), (days.get(day(s.start)) || new Set()).add(`${clock(s.start)}–${clock(s.end)}`));
+  return { ...ev, about: {
+    question: scrub(question.trim().replace(/\s+/g, ' ')), notes: scrub(notes.trim()),
+    runs: `${day(event.start)} ${clock(event.start)} to ${day(event.end)} ${clock(event.end)}`,
+    shifts: [...days].map(([d, times]) => `${d}: ${[...times].join(', ')}`),
+  } };
 }
 
 /** A checked answer in the event's moments: slots outside the event are cut off, slots left empty dropped. */

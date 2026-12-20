@@ -19,7 +19,8 @@ const answers = {
   'vineri seara': { status: 'ok', note: '', slots: [{ day: '2027-05-14', start: 17, end: 22 }] }, // Friday: not an event day
 };
 const asked = [];
-const readAvailability = async text => { asked.push(text); return answers[keyOf(text)]; };
+let seen;
+const readAvailability = async (text, window) => { asked.push(text); seen = window.about; return answers[keyOf(text)]; };
 
 let base, server, db, cookie = '', ev, satShift;
 async function call(method, path, body, anon = false) {
@@ -147,7 +148,35 @@ test('undo removes the import, except people with shifts or who confirmed', asyn
   assert.equal((await call('POST', `/api/events/${ev}/import/undo`, { batch: 'nope' })).code, 404);
 });
 
-test('without a Claude API key nothing is read and the import works as before', async () => {
+test('notes for the AI and the question are used, and the import keeps the reading the organizer saw', async () => {
+  const texts = ['depinde'], question = 'Când poți veni?', read = () => call('POST', `/api/events/${ev}/availability`, { texts, question, tz: 'UTC' });
+  assert.equal((await call('POST', `/api/events/${ev}/ai-notes`, { notes: 'x' }, true)).code, 401);
+  assert.equal((await call('POST', `/api/events/${ev}/ai-notes`, { notes: 'x'.repeat(1501) })).code, 400);
+  assert.equal((await call('POST', `/api/events/${ev}/ai-notes`, { notes: ' "Depinde" means all Saturday. ' })).code, 200);
+  assert.equal((await state()).event.aiNotes, '"Depinde" means all Saturday.');
+  const old = answers.depinde;
+  answers.depinde = { status: 'ok', note: '', slots: [{ day: SAT, start: 8, end: 22 }] };
+  const n = asked.length, r = await read();
+  answers.depinde = old;
+  assert.equal(asked.length, n + 1, 'new notes: read again');
+  assert.deepEqual([seen.question, seen.notes, seen.shifts], [question, '"Depinde" means all Saturday.', [`Saturday ${SAT}: 12:00–16:00`]]);
+  assert.equal(r.results[0].status, 'ok');
+  await read();
+  assert.equal(asked.length, n + 1, 'same notes: kept');
+  // Someone changes the notes before the import is confirmed.
+  await call('POST', `/api/events/${ev}/ai-notes`, { notes: '' });
+  const send = extra => call('POST', `/api/events/${ev}/import`, { rows: [{ line: 2, name: 'Nou', email: 'nou@example.test', availability: 'depinde' }], status: 'pending', dryRun: true, tz: 'UTC', question, ...extra });
+  assert.equal((await send({ reading: r.reading })).times.ok, 1);
+  assert.equal((await send({})).times.unread, 1);
+});
+
+test('a long answer is read and imported; only a far too long one is refused', async () => {
+  answers['x'.repeat(900)] = answers.depinde;
+  assert.equal((await call('POST', `/api/events/${ev}/availability`, { texts: ['x'.repeat(900)], tz: 'UTC' })).code, 200);
+  assert.equal((await call('POST', `/api/events/${ev}/availability`, { texts: ['x'.repeat(1001)], tz: 'UTC' })).code, 400);
+});
+
+test('without an API key nothing is read and the import works as before', async () => {
   const plain = createApp(db, { readAvailability: null });
   await new Promise(r => plain.listen(0, '127.0.0.1', r));
   try {

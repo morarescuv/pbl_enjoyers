@@ -1,26 +1,28 @@
 #!/usr/bin/env node
-// Reads a sign-up CSV, turns each distinct availability text into time slots with Claude Opus 5.5 (medium effort), and writes:
+// Reads a sign-up CSV, turns each distinct availability text into time slots, and writes:
 //   <file>.parsed.csv   every row as it was, plus status, slots, and earliest/latest time
 //   <file>.review.csv   the texts a coordinator should look at, with how many rows use each
 // Answers are cached per text in <file>.availability-cache.json, so a second run costs nothing and gives the
-// same result. Only the availability column is sent, with phone numbers and emails removed.
+// same result. Only the availability column, its name and --notes are sent, with phone numbers and emails removed.
+// Uses Gemini 3.5 Flash Lite when GEMINI_API_KEY is set, else Claude Opus 5.5.
 //
 //   node scripts/parse-availability.js signups.csv --days 2027-05-15..2027-05-16 [--hours 8-22]
-//        [--column "Disponibilitate"] [--dry-run]
+//        [--column "Disponibilitate"] [--notes "S1 is Saturday 8-12"] [--dry-run]
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { decode, parseCsv, guessFields } from '../shared/csv.js';
-import { eventWindow, fingerprint, keyOf, parseAll, askClaude, formatSlots, span, toCsv, separatorOf, scrub, MODEL } from '../availability.js';
+import { eventWindow, fingerprint, keyOf, parseAll, askClaude, askGemini, formatSlots, span, toCsv, separatorOf, scrub, MODEL, GEMINI_MODEL } from '../availability.js';
 
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,
-  options: { days: { type: 'string' }, hours: { type: 'string', default: '8-22' }, column: { type: 'string' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+  options: { days: { type: 'string' }, hours: { type: 'string', default: '8-22' }, column: { type: 'string' }, notes: { type: 'string', default: '' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
 });
-const usage = 'Usage: node scripts/parse-availability.js signups.csv --days 2027-05-15..2027-05-16 [--hours 8-22] [--column "Availability"] [--dry-run]';
+const usage = 'Usage: node scripts/parse-availability.js signups.csv --days 2027-05-15..2027-05-16 [--hours 8-22] [--column "Availability"] [--notes "what the AI should know"] [--dry-run]';
 if (opt.help || positionals.length !== 1 || !opt.days) { console.log(usage); process.exit(opt.help ? 0 : 1); }
 
 const file = positionals[0], base = file.replace(/\.csv$/i, '');
 const ev = eventWindow(opt.days, opt.hours);
+const gemini = process.env.GEMINI_API_KEY, model = gemini ? process.env.GEMINI_MODEL || GEMINI_MODEL : MODEL;
 const raw = decode(readFileSync(file)), sep = separatorOf(raw);
 const [head, ...rows] = parseCsv(raw);
 const headers = head.cells;
@@ -29,6 +31,7 @@ if (col < 0) {
   console.error(opt.column ? `No column named "${opt.column}". The columns are: ${headers.join(', ')}` : `Could not find the availability column. Name it with --column. The columns are: ${headers.join(', ')}`);
   process.exit(1);
 }
+ev.about = { question: scrub(headers[col]), notes: scrub(opt.notes.trim()) };
 const texts = rows.map(r => r.cells[col] || '');
 const distinct = new Map();
 // The first spelling of each text is the one shown and sent.
@@ -37,25 +40,26 @@ console.log(`${rows.length} rows, ${distinct.size} distinct availability texts i
 
 const cachePath = `${base}.availability-cache.json`;
 const store = existsSync(cachePath) ? JSON.parse(readFileSync(cachePath, 'utf8')) : {};
-const fp = fingerprint(ev), cache = (store[fp] ??= {});
+const fp = fingerprint(ev, model), cache = (store[fp] ??= {});
 const missing = [...distinct.keys()].filter(k => !cache[k]);
 
 if (opt['dry-run']) {
   // Shows exactly what would be sent, so anyone can check that no personal data goes out.
-  console.log(`${distinct.size - missing.length} already in the cache. These ${missing.length} would be sent to ${MODEL}:`);
+  console.log(`${distinct.size - missing.length} already in the cache. These ${missing.length} would be sent to ${model}:`);
   for (const k of missing) console.log(`  ${JSON.stringify(scrub(distinct.get(k)))}`);
   process.exit(0);
 }
 
 if (missing.length) {
   const { default: Anthropic } = await import('@anthropic-ai/sdk');
-  const client = new Anthropic();
+  const client = gemini ? null : new Anthropic();
   const save = () => writeFileSync(cachePath, JSON.stringify(store, null, 2) + '\n');
   let n = 0;
   try {
     await parseAll(missing.map(k => distinct.get(k)), ev, {
       cache,
       ask: async text => {
+        if (gemini) return askGemini(text, ev, { key: gemini, model });
         try { return await askClaude(client, text, ev); } catch (e) {
           // Errors that would repeat for every text (no sign-in, no credits, a request the API rejects): stop at once.
           const every = [Anthropic.CredentialsError, Anthropic.AuthenticationError, Anthropic.PermissionDeniedError, Anthropic.NotFoundError, Anthropic.BadRequestError];

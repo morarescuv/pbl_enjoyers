@@ -17,7 +17,17 @@ test('import a list, read availability, download invitations, and the volunteer 
   await expect(dialog.getByText('When they can help: 1 read, 1 needs a look.')).toBeVisible();
   await dialog.getByText('See what was understood').isVisible();
   await expect(dialog.getByText('“depinde”')).toBeVisible();
-  await dialog.getByRole('button', { name: 'Import 2 volunteers' }).click();
+  // Notes explain a word: the import waits until they are used, and reading again understands it.
+  await dialog.getByText('Help the AI understand this list').click();
+  const notes = dialog.getByLabel('What should it know?'), go = dialog.getByRole('button', { name: 'Import 2 volunteers' });
+  await notes.fill('"Depinde" means the whole day.');
+  await expect(go).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Read again' }).click();
+  await expect(dialog.getByText('When they can help: 2 read.')).toBeVisible();
+  await notes.fill('');
+  await dialog.getByRole('button', { name: 'Read again' }).click();
+  await expect(dialog.getByText('When they can help: 1 read, 1 needs a look.')).toBeVisible();
+  await go.click();
 
   const done = page.getByRole('dialog');
   await expect(done.getByRole('heading', { name: '2 volunteers imported' })).toBeVisible();

@@ -127,12 +127,14 @@ A post takes the colour of its worst current or upcoming shift. Alerts are calcu
 
 Volunteers > Import a list reads CSV files from Google Forms, Sheets or Excel and shows what will happen before saving. Rows without a valid email are skipped. When an email repeats, the last row is used. People already in the event are left unchanged.
 
-**Availability written in people's own words** ("sâmbătă 12-16", "dimineața", "nu pot sâmbătă", "depinde", in Romanian, English or Russian) is read by Claude Opus 5.5 at medium effort when the server has `ANTHROPIC_API_KEY` set (in Render or Vercel: the project's environment variables). Without it, `OPENROUTER_API_KEY` uses a model through [OpenRouter](https://openrouter.ai): `nvidia/nemotron-3.5-super-vl:free` by default, which is free but slower and rate-limited, and free models there may keep what they are sent. Set `OPENROUTER_MODEL` to choose another, for example `anthropic/claude-haiku-5.5`. Locally, put the key in `.env`: `npm start` and `npm run demo` read it. The import preview shows what was understood for each different answer:
+**Availability written in people's own words** ("sâmbătă 12-16", "dimineața", "nu pot sâmbătă", "depinde", in Romanian, English or Russian) is read by AI when the server has a key. With `GEMINI_API_KEY` ([create one here](https://aistudio.google.com/apikey)) it is read by Gemini 3.5 Flash Lite; `GEMINI_MODEL` chooses another Gemini model. On Google's free plan, what is sent may be used to improve their products; on the paid plan it is not. Without that key, `ANTHROPIC_API_KEY` uses Claude Opus 5.5 at medium effort. Without both, `OPENROUTER_API_KEY` uses a model through [OpenRouter](https://openrouter.ai): `nvidia/nemotron-3.5-super-vl:free` by default, which is free but slower and rate-limited, and free models there may keep what they are sent. Set `OPENROUTER_MODEL` to choose another, for example `anthropic/claude-haiku-5.5`. Locally, copy `.env.example` to `.env` and put the key there: `npm start` and `npm run demo` read it. In Render or Vercel, add it to the project's environment variables and deploy again. The import preview shows what was understood for each different answer:
 - **Read:** the time slots are used for scheduling.
 - **Read with a guess:** the slots are used, but the app asks before scheduling that person until they confirm. Automatic filling leaves them out until then.
 - **Needs a look:** their words are kept and the app asks before scheduling them, as without a key.
 
-Only the availability texts are sent, a few at a time, with phone numbers and emails removed: never names or other columns. Answers are checked before they are used (event days only, hours that make sense, inside the event) and kept in the database per text, so importing the same text again costs nothing. A person can have several slots ("Saturday 8–12, Sunday 8–12"), and only those count as free. Times you set by hand replace them. Without a key, the import works as before.
+**Help the AI understand this list**, in the import window, is for notes such as "S1 is Saturday 8 to 12" or "morning means 9 to 13". They win over the general rules, are kept with the event, and **Read again** uses them straight away. The AI also gets the column's name (the form's question), the event's days and hours, and its shift times, so "first shift" or a plain "Saturday" under "When can you not come?" can be understood.
+
+Only the availability texts and that context are sent, a few texts at a time, with phone numbers and emails removed: never the name, email or phone columns. Answers are checked before they are used (event days only, hours that make sense, inside the event) and kept in the database per text, so importing the same text again costs nothing. A person can have several slots ("Saturday 8–12, Sunday 8–12"), and only those count as free. Times you set by hand replace them. Without a key, the import works as before.
 
 After an import, **Download invitation list** gives a CSV with each person's personal link and a ready message, plus a WhatsApp link when the phone number has a country code. The app does not send messages itself. The same list, for everyone who has not confirmed yet, is under Invite > Invitation links. **Undo this import** removes everyone it added, except people who already have shifts or confirmed.
 
@@ -143,7 +145,7 @@ Imported volunteers need no account. Their personal link opens a short check fir
 `scripts/parse-availability.js` does the same reading on a CSV file, without the app:
 
 ```
-ant auth login        # or set ANTHROPIC_API_KEY
+ant auth login        # or set GEMINI_API_KEY or ANTHROPIC_API_KEY
 npm run availability -- signups.csv --days 2027-05-15..2027-05-16 --hours 8-22 --dry-run   # shows what would be sent
 npm run availability -- signups.csv --days 2027-05-15..2027-05-16 --hours 8-22
 ```
@@ -152,7 +154,7 @@ It writes `signups.parsed.csv`, which is every row plus its status (`ok`, `assum
 
 ## Layout
 
-- `server.js` API, sign-in, live updates. `db.js` schema and queries. `availability.js` reading free-text availability with Claude.
+- `server.js` API, sign-in, live updates. `db.js` schema and queries. `availability.js` reading free-text availability with Gemini, Claude or OpenRouter.
 - `shared/rules.js` status, alerts, scheduling conflicts, candidate ranking.
 - `public/style.css` look and feel; rules in `design-system/MASTER.md`. Light by default; dark is in the account menu.
 - `public/app.js` organizer app. `public/volunteer.js` application form and volunteer app. `public/calendar.js` the calendar both use. `public/rewards.js` how badges and progress look.

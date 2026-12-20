@@ -1,7 +1,7 @@
 // The availability parser without the API: a fake model stands in for Claude, so these run offline and free.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { eventWindow, systemPrompt, answerSchema, keyOf, scrub, validate, parseAll, formatSlots, span, toCsv, separatorOf, fingerprint, askOpenRouter, OPENROUTER_MODEL } from '../availability.js';
+import { eventWindow, systemPrompt, answerSchema, keyOf, scrub, validate, parseAll, formatSlots, span, toCsv, separatorOf, fingerprint, askOpenRouter, OPENROUTER_MODEL, askGemini, GEMINI_MODEL, withContext, windowFor } from '../availability.js';
 
 // Saturday and Sunday.
 const ev = eventWindow('2027-05-15..2027-05-16', '8-22');
@@ -130,4 +130,44 @@ test('OpenRouter: same prompt and schema, a few retries when busy, and a wrong k
   assert.equal(cut.status, 'needs_review');
   // Answers from another model are kept apart.
   assert.notEqual(fingerprint(ev), fingerprint(ev, OPENROUTER_MODEL));
+});
+
+test('Gemini: the right model, key and schema; busy is tried again, a wrong key stops at once', async () => {
+  const answer = { status: 'ok', slots: [{ day: ev.days[0], start: 12, end: 16 }], note: '' };
+  const reply = (status, data) => async () => ({ ok: status < 400, status, json: async () => data });
+  const said = (text, finishReason = 'STOP') => ({ candidates: [{ finishReason, content: { parts: [{ text: 'hmm', thought: true }, { text }] } }] });
+  let sent;
+  const ok = async (url, init) => { sent = { url, headers: init.headers, body: JSON.parse(init.body) }; return reply(200, said(JSON.stringify(answer)))(); };
+  assert.deepEqual(await askGemini('sâmbătă 12-16, sunați 0722 123 456', ev, { key: 'k', fetchFn: ok }), answer);
+  assert.equal(GEMINI_MODEL, 'gemini-3.5-flash-lite');
+  assert.ok(sent.url.endsWith('/models/gemini-3.5-flash-lite:generateContent'));
+  assert.ok(!sent.url.includes('key='), 'the key is never part of the address');
+  assert.equal(sent.headers['x-goog-api-key'], 'k');
+  assert.equal(sent.body.contents[0].parts[0].text, 'sâmbătă 12-16, sunați [phone removed]');
+  assert.equal(sent.body.systemInstruction.parts[0].text, systemPrompt(ev));
+  assert.deepEqual(sent.body.generationConfig.responseJsonSchema, answerSchema(ev));
+  for (const code of [429, 503]) {
+    let n = 0;
+    assert.deepEqual(await askGemini('x', ev, { key: 'k', wait: async () => {}, fetchFn: (...a) => (n++ ? ok(...a) : reply(code, {})()) }), answer);
+  }
+  await assert.rejects(askGemini('x', ev, { key: 'bad', fetchFn: reply(400, { error: { message: 'API key not valid.' } }) }), e => e.fatal && /not valid/.test(e.message));
+  await assert.rejects(askGemini('x', ev, { key: 'k', wait: async () => {}, fetchFn: reply(503, {}) }), e => !e.fatal);
+  for (const data of [said('{"sta', 'MAX_TOKENS'), said('', 'SAFETY'), said('not json'), { promptFeedback: { blockReason: 'OTHER' } }]) assert.equal((await askGemini('x', ev, { key: 'k', fetchFn: reply(200, data) })).status, 'needs_review');
+});
+
+test('context: the question, the shifts and the notes reach the prompt, without contact details, and change the cache', () => {
+  const at = (d, h) => Date.parse(`2027-05-${d}T00:00Z`) + h * 3600e3, event = { start: at(15, 10), end: at(16, 20) };
+  const base = windowFor(event, 'UTC'), shift = (d, a, b) => ({ start: at(d, a), end: at(d, b) });
+  const about = { event, tz: 'UTC', shifts: [shift(15, 16, 20), shift(15, 10, 16), shift(15, 10, 16), shift(16, 22, 26)] };
+  const full = withContext(base, { ...about, question: 'Când NU poți veni?', notes: 'S1 = sâmbătă 8-12. Ana: ana@example.test, 0722 123 456' });
+  const p = systemPrompt(full);
+  assert.ok(p.includes('Când NU poți veni?'));
+  assert.ok(p.includes('Saturday 2027-05-15: 10:00–16:00, 16:00–20:00'), 'in order, each once');
+  assert.ok(p.includes('Sunday 2027-05-16: 22:00–02:00'));
+  assert.ok(p.includes('from Saturday 2027-05-15 10:00 to Sunday 2027-05-16 20:00'));
+  assert.ok(p.includes('S1 = sâmbătă 8-12') && !p.includes('ana@example.test') && !p.includes('0722'));
+  assert.ok(p.indexOf('S1 =') > p.indexOf('Examples'), 'the notes come last, so they win');
+  assert.equal(fingerprint(full), fingerprint(withContext(base, { ...about, question: 'Când NU poți veni?', notes: 'S1 = sâmbătă 8-12. Ana: ana@example.test, 0722 123 456' })));
+  assert.notEqual(fingerprint(full), fingerprint(withContext(base, { ...about, question: 'Când NU poți veni?' })));
+  assert.notEqual(fingerprint(full), fingerprint(withContext(base, { ...about, question: 'Când poți veni?', notes: 'S1 = sâmbătă 8-12. Ana: ana@example.test, 0722 123 456' })));
 });
