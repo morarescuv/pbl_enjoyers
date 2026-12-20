@@ -218,7 +218,7 @@ function schedule() {
     .map(p => ({ p, h: assignedHours(S.ev, p.id) })).sort((a, b) => a.h - b.h || a.p.name.localeCompare(b.p.name));
   return html`<div class="head page"><h1>Schedule</h1>
     ${daySwitch(days, key, now, day, (d, on, label) => html`<button data-act="day" data-id="${d}" aria-pressed="${on}">${label}</button>`)}
-    <div class="calbar"><button class="tog" data-act="only" data-id="${S.only ? 0 : 1}" aria-pressed="${S.only}"><i class="av open" aria-hidden="true"></i>Needs people<b>${gaps.length}</b></button><button class="tog people" data-act="bench" aria-pressed="${!!S.bench}">${icon('users', 18)}People</button></div></div>
+    <div class="calbar"><button class="tog" data-act="import-shifts">${icon('upload', 18)}Import shifts</button><button class="tog" data-act="only" data-id="${S.only ? 0 : 1}" aria-pressed="${S.only}"><i class="av open" aria-hidden="true"></i>Needs people<b>${gaps.length}</b></button><button class="tog people" data-act="bench" aria-pressed="${!!S.bench}">${icon('users', 18)}People</button></div></div>
   ${picked ? html`<p class="tip on">${avatar(picked.name)}<b>Where should ${picked.name.split(' ')[0]} go?</b><button class="sm" data-act="pick" data-id="${picked.id}">Cancel</button></p>` : ''}
   <div class="sched ${S.bench ? 'with' : ''}">
     ${S.only && !gaps.length ? html`<p class="calm good">${face(event.name, 'happy')}Every spot has someone.</p>` : calendar({ event, key, all, shown, posts: cols, now, block: (s, style) => calBlock(s, picked, style),

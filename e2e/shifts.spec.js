@@ -13,7 +13,7 @@ const csv = (name, text) => ({ name, mimeType: 'text/csv', buffer: Buffer.from(t
 test('import shifts into an empty event, then clean up the imported volunteers', async ({ page }) => {
   const start = new Date(2027, 4, 15, 8).getTime(), end = new Date(2027, 4, 16, 22).getTime(); // Saturday and Sunday
   const { id } = await api(page, 'POST', '/events', { name: 'Shift list', start, end }), state = () => api(page, 'GET', `/events/${id}/state`);
-  await page.goto(`/e/${id}/dashboard`);
+  await page.goto(`/e/${id}/schedule`); // the same button as on the dashboard
   await page.getByRole('button', { name: 'Import shifts' }).click();
   const dialog = page.getByRole('dialog'), file = page.getByLabel('CSV file');
   await file.setInputFiles(csv('people.csv', 'Nume,Email\nAna,ana@example.test'));
@@ -31,7 +31,7 @@ test('import shifts into an empty event, then clean up the imported volunteers',
   expect(st.shifts.map(s => s.needed).sort((a, b) => a - b)).toEqual([8, 10, 10, 10]);
   expect(st.event.end).toBe(new Date(2027, 4, 16, 23).getTime());
   await page.getByRole('button', { name: 'Undo this import' }).click();
-  await expect(page.getByRole('heading', { name: 'Set up your first post' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'No posts to schedule yet' })).toBeVisible();
 
   // Imported volunteers can be removed at once; whoever was added by hand stays.
   await api(page, 'POST', `/events/${id}/people`, { name: 'Added Hand', email: 'hand@example.test' });
