@@ -7,7 +7,7 @@
 import { openDb, COLUMNS } from './db.js';
 
 const KEEP = 300; // changes kept online for other copies to catch up; older copies load everything again
-const TABLES = ['users', 'sessions', 'events', 'posts', 'shifts', 'people', 'assignments', 'activity', 'contributions', 'profiles', 'incidents', 'fill_rejections'];
+const TABLES = ['users', 'sessions', 'events', 'posts', 'shifts', 'people', 'assignments', 'activity', 'contributions', 'profiles', 'incidents', 'fill_rejections', 'availability_cache'];
 const OWN = {
   _changes: 'CREATE TABLE _changes (version INTEGER PRIMARY KEY, at INTEGER NOT NULL, statements TEXT NOT NULL)',
   _limits: 'CREATE TABLE _limits (key TEXT PRIMARY KEY, n INTEGER NOT NULL, until INTEGER NOT NULL)',

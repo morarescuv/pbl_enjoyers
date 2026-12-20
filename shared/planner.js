@@ -18,7 +18,7 @@
 //
 // When a spot has no candidate at all, a swap may still fill it: someone already planned elsewhere moves
 // over, and either a free volunteer takes their old place or that place, far less urgent, is left to fill later.
-import { HOUR, MIN, SOON, phase, covers, overlaps, shiftStatus, checkAssign, isLate, isMissed, dueAt } from './rules.js';
+import { HOUR, MIN, SOON, phase, covers, overlaps, shiftStatus, checkAssign, isLate, isMissed, dueAt, pairKey } from './rules.js';
 
 
 export const FILL_MODES = { off: 'Off', suggest: 'Suggest changes for me to approve', auto: 'Fill urgent gaps by itself, suggest the rest' };
@@ -36,7 +36,7 @@ const byId = (list, id) => list.find(x => x.id === id);
 const postName = (st, shift) => byId(st.posts, shift.postId)?.name || 'that post';
 /** The same plan always has the same signature, so a rejected one is never offered again. */
 export const signature = steps => steps.map(s => `${s.kind}:${s.personId}:${s.fromShiftId || s.replaceId || ''}>${s.shiftId}`).sort().join('|');
-export const pairKey = (personId, shiftId) => `pair:${personId}:${shiftId}`;
+export { pairKey };
 
 /** Assignments in a shift under way whose volunteer is more than `GIVE_UP` late. */
 export const overdue = (state, shift, now) => state.assignments.filter(a => a.shiftId === shift.id && isLate(a, shift, now) && now - dueAt(a, shift) >= GIVE_UP);

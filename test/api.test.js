@@ -123,13 +123,31 @@ test('attendance, live replacement and history', async () => {
   assert.equal((await att(b, 'in')).code, 200);
   assert.equal((await att(b, 'in')).code, 409);
   assert.equal((await call('DELETE', `/api/assignments/${b}`)).code, 409);
-  assert.equal((await assign(shift, r, { replaceId: a })).code, 200);
-  assert.equal((await state()).assignments.find(x => x.id === a).noShow, true, 'the absence stays on record');
+  // Replacing is not the same as saying they did not come: the organizer says why. Leo was put on just now, so he
+  // is not late, and nobody can say yet that he did not come.
+  assert.equal((await assign(shift, r, { replaceId: a })).code, 400);
+  assert.equal((await assign(shift, r, { replaceId: a, reason: 'noshow' })).code, 409);
+  assert.equal((await assign(shift, r, { replaceId: a, reason: 'cant', note: 'ill' })).code, 200);
+  const leo = (await state()).assignments.find(x => x.id === a);
+  assert.equal(leo.noShow, true, 'his spot is free');
+  assert.ok(leo.urgentAt, 'and the absence is excused, so it is not counted as a missed shift');
+  assert.equal(leo.urgentReason, 'ill');
   assert.equal((await att(b, 'out')).code, 200);
   assert.equal((await att(b, 'undo')).code, 200);
   const h = (await call('GET', `/api/events/${ev}/activity?q=Rita&post=${post}`)).list;
-  assert.match(h[0].text, /^replaced Late Leo with Rita at Gate/);
+  assert.match(h[0].text, /^replaced Late Leo, who cannot come \(ill\), with Rita at Gate/);
   assert.equal(h[0].actor, 'Olga');
+});
+test('a change of plans before the shift just frees the spot, and leaves no mark', async () => {
+  const later = await mkShift(now + 20 * HOUR, now + 22 * HOUR, 1), p = await add({ name: 'Moved Mo' }), q = await add({ name: 'New Nia' });
+  const a = (await assign(later, p)).id;
+  assert.equal((await assign(later, q, { replaceId: a, reason: 'noshow' })).code, 409, 'the shift has not even started');
+  assert.equal((await assign(later, q, { replaceId: a, reason: 'plan', note: 'needed at the bar' })).code, 200);
+  const st = await state();
+  assert.equal(st.assignments.some(x => x.personId === p), false, 'Mo has no record on it at all');
+  assert.deepEqual(st.assignments.filter(x => x.shiftId === later).map(x => x.personId), [q]);
+  const h = (await call('GET', `/api/events/${ev}/activity?q=Nia`)).list;
+  assert.match(h[0].text, /^replaced Moved Mo, because of a change of plans \(needed at the bar\), with New Nia/);
 });
 test('fill uses free people and shifts can be split', async () => {
   const before = (await state()).shifts.length;

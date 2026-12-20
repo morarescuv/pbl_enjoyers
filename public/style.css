@@ -459,7 +459,7 @@ button .n { font-size: .85rem; padding: 1px 8px; border-radius: 8px; background:
 .dash > .desk { display: grid; gap: 10px; margin: 0; } .dash .calm { margin: 0; }
 /* volunteers: numbers first, the words under them */
 .filters { display: flex; flex-wrap: wrap; gap: 8px; } .filters button { gap: 8px; border-color: transparent; background: var(--card); box-shadow: var(--lift); border-radius: 12px; color: var(--soft); font-weight: 500; } .filters b { color: var(--ink); font-variant-numeric: tabular-nums; } .filters button:hover { background: var(--tint); }
-.filters [aria-pressed=true], .filters [aria-pressed=true]:hover { background: var(--action); color: #fff; } .filters [aria-pressed=true] b { color: #fff; } .filters .f-pending:not([aria-pressed=true]) b { color: var(--yellow-ink); } .filters .f-rate b::before { content: '★'; color: light-dark(#d9a441, #e0b665); margin-right: 4px; } .filters .f-rate[aria-pressed=true] b::before { color: #f3d08a; }
+.filters [aria-pressed=true], .filters [aria-pressed=true]:hover { background: var(--action); color: #fff; } .filters [aria-pressed=true] b { color: #fff; } .filters .f-pending:not([aria-pressed=true]) b { color: var(--yellow-ink); } .filters .f-look:not([aria-pressed=true]) b { color: var(--red-ink, var(--red)); } .filters .f-rate b::before { content: '★'; color: light-dark(#d9a441, #e0b665); margin-right: 4px; } .filters .f-rate[aria-pressed=true] b::before { color: #f3d08a; }
 .rating { padding: 4px 18px; } .rating li { display: flex; align-items: center; gap: 12px; padding: 12px 0; } .rating li + li { border-top: 1px solid var(--line); } .rating .who { flex: 1; min-width: 0; } .rating + .hint { margin-top: 12px; }
 @media (max-width: 1180px) { .dash { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; } .d-posts, .dash > .seg, .d-now, .d-next, .dash > .desk { grid-column: 1; grid-row: auto; } .dash .t-posts { display: inline-flex; } .d-posts { display: none; } .dash.on-posts .d-posts { display: block; } .dash.on-posts :is(.d-now, .d-next, .desk) { display: none; } .dash.on-next .desk { display: none; } }
 @media (max-width: 760px) {
@@ -480,3 +480,22 @@ dialog.door footer { margin-top: 14px; justify-content: center; } dialog.door .n
 @media print { body:has(dialog.door) > :not(dialog.door) { display: none !important; } dialog.door::backdrop { display: none; } dialog.door { position: static; width: 100%; max-width: none; max-height: none; box-shadow: none; background: #fff; color: #000; animation: none; } dialog.door > :not(.poster) { display: none; } .poster .qr { width: 150mm; } .poster h2 { font-size: 38pt; } .poster .lead, .poster .brand { font-size: 18pt; color: #000; } }
 
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after, ::backdrop { animation: none !important; transition: none !important; } }
+/* An imported volunteer checks their details (volunteer.js, confirmCard) */
+.confirm-card { display: grid; gap: 12px; box-shadow: inset 0 0 0 2px var(--action), var(--lift); }
+.confirm-card h2 { display: flex; gap: 10px; align-items: center; margin: 0; }
+.confirm-card form { display: grid; gap: 14px; } .confirm-card fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 8px; } .confirm-card legend { font-weight: 600; margin-bottom: 6px; }
+.slot-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.slot-rows li { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 8px; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.slot-rows select { grid-column: 1 / -1; } .slot-rows input[type=time] { min-width: 0; }
+/* A name in the volunteer list with how sure their times are */
+.name-line { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; } .name-line .badge { font-size: .78rem; }
+/* Volunteer list groups: best availability first */
+tr.group th { text-align: left; padding: 10px 16px; font-size: .82rem; font-weight: 600; color: var(--soft); background: var(--sunk); border-top: 1px solid var(--line); }
+tbody tr.group:hover { background: none; }
+tr.group .count { margin-left: 6px; font-weight: 500; }
+tr.g-pending th { color: var(--action); } tr.g-approved th { color: var(--green-ink); } tr.g-declined th { color: var(--soft); }
+@media (max-width: 760px) { tr.group { background: none; box-shadow: none; padding: 6px 0 0; } tr.group th { display: block; padding: 0 4px; border: 0; background: none; } }
+/* Why someone is replaced (app.js, replaceReason) */
+.why-form { display: grid; gap: 14px; } .why-form fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 8px; }
+.check.choice { padding: 12px; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--control); cursor: pointer; } .check.choice:has(:checked) { box-shadow: inset 0 0 0 2px var(--action); background: var(--tint); }
+.check.choice input { accent-color: var(--action); }

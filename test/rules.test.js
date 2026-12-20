@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { HOUR, MIN, shiftStatus, postStatus, buildAlerts, checkAssign, candidates, relevantAssignment, deskCheck, isMissed, labelOf, urgentShifts } from '../shared/rules.js';
+import { HOUR, MIN, shiftStatus, postStatus, buildAlerts, checkAssign, candidates, relevantAssignment, deskCheck, isMissed, labelOf, urgentShifts, replaceReasons, GRACE } from '../shared/rules.js';
 
 const T = 1_800_000_000_000;
 const person = (id, x = {}) => ({ id, name: `P${id}`, status: 'approved', preferredPostId: null, availStart: null, availEnd: null, busy: [], ...x });
@@ -109,4 +109,35 @@ test('the desk sees the right shift', () => {
   const s = make([asg(1, 1, 1)]);
   assert.equal(relevantAssignment(s, 1, T - 2 * HOUR), null);
   assert.equal(relevantAssignment(s, 1, T - 30 * MIN).a.id, 1);
+});
+
+test('why someone is replaced depends on the time: "did not come" only once they are late', () => {
+  const start = 10 * HOUR, shift = { start, end: start + 4 * HOUR }, a = { created: start - HOUR };
+  const keys = now => replaceReasons(a, shift, now).map(r => r[0]);
+  assert.deepEqual(keys(start - HOUR), ['cant', 'plan'], 'before the shift');
+  assert.deepEqual(keys(start + 5 * MIN), ['cant', 'plan'], 'just started: they may be on their way');
+  assert.deepEqual(keys(start + GRACE + MIN), ['noshow', 'cant', 'plan'], 'late: did not come comes first');
+  assert.match(replaceReasons(a, shift, start + 25 * MIN)[0][2], /^25 min late/);
+  // Called in mid-shift: late counts from when they were put on, not from the start.
+  assert.deepEqual(replaceReasons({ created: start + 2 * HOUR }, shift, start + 2 * HOUR + 5 * MIN).map(r => r[0]), ['cant', 'plan']);
+  assert.deepEqual(keys(start + MIN).length, 2);
+  assert.deepEqual(replaceReasons({ ...a, checkedInAt: start }, shift, start + HOUR).map(r => r[0]), ['cant', 'plan'], 'here, so never "did not come"');
+});
+
+test('someone who said they cannot do a shift is not put back on it without a question', async () => {
+  const { pairKey } = await import('../shared/rules.js');
+  const shift = { id: 7, postId: 1, start: 10 * HOUR, end: 12 * HOUR, needed: 1 }, person = { id: 3, name: 'Kim', status: 'approved' };
+  const state = { shifts: [shift], posts: [{ id: 1, name: 'Gate' }], people: [person], assignments: [], fillRejections: [pairKey(3, 7)] };
+  const { blocks, warnings } = checkAssign(state, person, shift, 0);
+  assert.deepEqual(blocks, []);
+  assert.match(warnings.join(), /Kim said they cannot do this shift/);
+});
+
+test('an urgent alert is answered once someone is put on the shift after it', () => {
+  const shift = { id: 1, postId: 1, start: 0, end: 4 * HOUR, needed: 2 }, now = HOUR;
+  const base = { shifts: [shift], posts: [{ id: 1, name: 'Gate' }], people: [{ id: 1, name: 'Kim' }, { id: 2, name: 'Lea' }], incidents: [], event: { start: 0, end: 5 * HOUR } };
+  const kim = { id: 1, shiftId: 1, personId: 1, noShow: true, urgentAt: HOUR - MIN, urgentReason: 'I am ill', created: -HOUR };
+  const types = st => buildAlerts(st, now).map(a => a.type);
+  assert.ok(types({ ...base, assignments: [kim] }).includes('urgent'));
+  assert.ok(!types({ ...base, assignments: [kim, { id: 2, shiftId: 1, personId: 2, created: HOUR - MIN }] }).includes('urgent'));
 });

@@ -62,6 +62,20 @@ export function isLate(a, shift, now) {
   return !a.checkedInAt && !a.noShow && phase(shift, now) === 'live' && now >= dueAt(a, shift) + GRACE;
 }
 
+/**
+ * Why an organizer replaces someone, as it can honestly be said at this moment: [key, label, what it means].
+ * The first is the likely one. Only "did not come" counts against the person, and only once they are late:
+ * before that nobody can know they will not come.
+ */
+export function replaceReasons(a, shift, now) {
+  const late = isLate(a, shift, now), mins = Math.floor((now - dueAt(a, shift)) / MIN);
+  const reasons = [
+    ['cant', 'They told us they cannot come', 'Ill, an emergency, a travel problem. It is not held against them.'],
+    ['plan', 'Change of plans', 'Your decision, for example they are needed elsewhere. It is not held against them.'],
+  ];
+  return late ? [['noshow', 'Did not come', `${mins} min late and not checked in. It counts as a missed shift.`], ...reasons] : reasons;
+}
+
 /** Did not come: an organizer said so, or the shift ended without a check-in. */
 export const isMissed = (a, shift, now) => a.noShow || (!a.checkedInAt && phase(shift, now) === 'ended');
 
@@ -122,7 +136,9 @@ export function buildAlerts(state, now) {
     if (st.phase === 'ended') continue;
     const base = { when: st.phase === 'live' ? 'now' : 'next', shiftId: shift.id, postId: shift.postId, postName: post.get(shift.postId)?.name, at: shift.start };
     // An urgent alert stands in for the gap it opened, until the spot is filled again or the shift ends.
-    const urgent = st.open ? state.assignments.filter(x => x.shiftId === shift.id && isUrgent(x)) : [];
+    // Once someone has been given the spot (put on this shift at or after the alert), the alert has been answered.
+    const answered = x => state.assignments.some(y => y.shiftId === shift.id && y.id !== x.id && !y.noShow && (y.created || 0) >= x.urgentAt);
+    const urgent = st.open ? state.assignments.filter(x => x.shiftId === shift.id && isUrgent(x) && !answered(x)) : [];
     if (st.open && !urgent.length) out.push({ ...base, key: `gap-${shift.id}`, type: 'gap', level: 'yellow', open: st.open, phase: st.phase });
     for (const a of state.assignments.filter(x => x.shiftId === shift.id)) {
       const p = person.get(a.personId);
@@ -176,11 +192,17 @@ export function checkAssign(state, person, shift, now, ignoreId = null) {
   }
   if (!available(person, shift)) warnings.push(`${person.name} said they are not available for this whole shift`);
   else if (unclear(person)) warnings.push(`${person.name} wrote “${person.availText}” about when they are available`);
+  if ((state.fillRejections || []).includes(pairKey(person.id, shift.id))) warnings.push(`${person.name} said they cannot do this shift`);
+  else if (guessed(person)) warnings.push(`${person.name}'s times were read from “${person.availText}” with a guess, and they have not confirmed them yet`);
   return { blocks, warnings };
 }
 
+/** A person who said no to one shift: kept in fill_rejections, so they are not offered it again. */
+export const pairKey = (personId, shiftId) => `pair:${personId}:${shiftId}`;
 /** Imported availability is in the person's own words, so someone has to read it until times are set. */
-export const unclear = p => !!p.availText && p.availStart == null && p.availEnd == null;
+export const unclear = p => !!p.availText && !p.availSlots?.length && p.availStart == null && p.availEnd == null;
+/** Times read from what they wrote, where the reader had to fill something in, and nobody has confirmed them. */
+export const guessed = p => p.availStatus === 'assumed' && !!p.availSlots?.length;
 
 export function findClash(state, person, shift, now, ignoreId = null) {
   for (const a of state.assignments) {
@@ -191,8 +213,10 @@ export function findClash(state, person, shift, now, ignoreId = null) {
   return (person.busy || []).find(b => overlaps(b, shift))?.label || null;
 }
 
-export const available = (p, shift) =>
-  (p.availStart == null || p.availStart <= shift.start) && (p.availEnd == null || p.availEnd >= shift.end);
+/** Free for the whole shift: inside one of their time slots when they have several, else inside their from/until. */
+export const available = (p, shift) => (p.availSlots?.length
+  ? p.availSlots.some(s => s.start <= shift.start && s.end >= shift.end)
+  : (p.availStart == null || p.availStart <= shift.start) && (p.availEnd == null || p.availEnd >= shift.end));
 
 export function assignedHours(state, personId) {
   return state.assignments

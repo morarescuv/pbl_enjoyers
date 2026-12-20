@@ -7,15 +7,23 @@
     "node": ">=24"
   },
   "scripts": {
-    "start": "node server.js",
-    "demo": "node scripts/demo.js",
-    "demo:phone": "node scripts/demo.js --phone",
-    "test": "node --test"
+    "start": "node --env-file-if-exists=.env server.js",
+    "demo": "node --env-file-if-exists=.env scripts/demo.js",
+    "demo:phone": "node --env-file-if-exists=.env scripts/demo.js --phone",
+    "test": "node --test",
+    "test:e2e": "playwright test",
+    "test:e2e:ui": "playwright test --ui",
+    "test:e2e:report": "playwright show-report",
+    "availability": "node scripts/parse-availability.js"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.23.0",
     "@fontsource-variable/onest": "^5.3.2",
     "@libsql/client": "^0.18.0",
     "jsqr": "^1.4.0",
     "qrcode-generator": "^1.4.4"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
   }
 }

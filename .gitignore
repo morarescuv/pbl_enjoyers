@@ -4,3 +4,12 @@ dist/
 .vercel/
 .env*
 .claude/
+test-results/
+playwright-report/
+e2e/.auth/
+# Output of scripts/parse-availability.js: it holds what volunteers wrote
+*.availability-cache.json
+*.parsed.csv
+*.review.csv
+# Real sign-up lists hold volunteers' names, emails and phone numbers: never commit them
+test/voluntari.csv

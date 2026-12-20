@@ -1,5 +1,5 @@
 import { $, html, api, clock, day, span, when, duration, toInput, fromInput, withTimes, toast, openDialog, ask, onSubmit, drawQr, copy, mark, face, gateArt, wireCrowd, cheer, passwordField, wirePassword, address, setBase } from './lib.js';
-import { HOUR, MIN, EARLY, labelOf, shiftStatus, postStatus, byUrgency, buildAlerts, kindOfIncident, checkAssign, candidates, covers, phase, isPresent, isLate, isMissed, isUrgent, dueAt, assignedHours, unclear, toRate } from '/shared/rules.js';
+import { HOUR, MIN, EARLY, labelOf, shiftStatus, postStatus, byUrgency, buildAlerts, kindOfIncident, checkAssign, candidates, covers, phase, isPresent, isLate, isMissed, isUrgent, dueAt, assignedHours, unclear, toRate, replaceReasons } from '/shared/rules.js';
 import { verified } from '/shared/rewards.js';
 import { decode, parseCsv, guessFields, toPeople, FIELDS } from '/shared/csv.js';
 import { applyPage, herePage, passPage, remember } from './volunteer.js';
@@ -248,10 +248,42 @@ async function assign(shiftId, personId, extra = {}) {
   return true;
 }
 
+/**
+ * Replacing someone is not saying they did not come. The organizer says why, choosing from what can be true now:
+ * "did not come" is only offered once they are late. Resolves to { reason, note }, or null when cancelled.
+ */
+function replaceReason(a, shift, next) {
+  const was = byId(S.ev.people, a.personId), list = replaceReasons(a, shift, Date.now());
+  return new Promise(done => {
+    let answer = null;
+    const d = openDialog(html`<h2>Why is ${was.name} replaced?</h2>
+      <p class="hint">${next.name} takes the spot at ${postOf(shift).name}, ${when(shift.start, shift.end)}.</p>
+      <form class="why-form"><fieldset><legend class="sr">Reason</legend>${list.map(([k, label, hint], i) => html`<label class="check choice"><input type="radio" name="reason" value="${k}" ${i ? '' : 'checked'}><span>${label}<span class="opt">${hint}</span></span></label>`)}</fieldset>
+        <label>What happened <span class="opt">optional, kept in the history</span><input name="note" maxlength="120" placeholder="For example: ill, train cancelled"></label>
+        <div class="row end"><button type="button" data-no>Cancel</button><button class="primary" type="submit">Replace ${was.name.split(/\s+/)[0]}</button></div></form>`, { cls: 'small', onClose: () => done(answer) });
+    $('[data-no]', d).onclick = () => d.close();
+    $('form', d).onsubmit = e => { e.preventDefault(); const f = new FormData(e.target); answer = { reason: f.get('reason'), note: f.get('note').trim() }; d.close(); };
+  });
+}
+
 // ---- volunteers ----
 const prefName = p => byId(S.ev.posts, p.preferredPostId)?.name || 'Anywhere';
+/** Read from what people wrote (availability.js on the server): how sure it is. */
+const READ = { ok: ['green', 'Read from what they wrote'], assumed: ['yellow', 'Read with a guess'], needs_review: ['red', 'Needs a look'], confirmed: ['green', 'Confirmed by them'] };
+const slotText = slots => slots.map(s => `${day(s.start)} ${span(s.start, s.end)}`).join(', ');
+const unconfirmed = p => !!p.importBatch && !p.confirmedAt && p.status !== 'declined';
+/** Someone has to read what they wrote before scheduling them: unclear, or never read. */
+const needsLook = p => p.status !== 'declined' && (p.availStatus === 'needs_review' || unclear(p));
+/** The short badge next to a name in the list: how sure their times are. */
+const SHORT = { needs_review: ['red', 'Needs a look'], assumed: ['yellow', 'Times guessed'], ok: ['green', 'Times read'], confirmed: ['green', 'Confirmed'] };
+/** The volunteer list is grouped by how good their times are, best first. */
+const GROUPS = [['pending', 'To review'], ['approved', 'Approved'], ['declined', 'Declined']];
+/** Inside a group, people with the same badge stay together, best first: confirmed, set by hand (no badge), read, guessed, needs a look. */
+const timesRank = p => (needsLook(p) ? 4 : p.availStatus === 'confirmed' ? 0 : p.availStatus === 'assumed' ? 3 : p.availStatus === 'ok' ? 2 : 1);
+const availBadge = p => { const b = needsLook(p) ? SHORT.needs_review : p.availText && SHORT[p.availStatus]; return b ? badge(...b) : ''; };
 function availability(p) {
   if (unclear(p)) return `“${p.availText}”`;
+  if (p.availSlots?.length) return slotText(p.availSlots);
   const { start, end } = S.ev.event, a = p.availStart > start ? p.availStart : null, b = p.availEnd && p.availEnd < end ? p.availEnd : null;
   const f = t => `${day(t)} ${clock(t)}`;
   return a && b ? `${f(a)} to ${f(b)}` : a ? `From ${f(a)}` : b ? `Until ${f(b)}` : 'Whole event';
@@ -266,19 +298,20 @@ function rateList(q) {
 function volunteers() {
   const { people, event } = S.ev, c = s => people.filter(p => p.status === s).length;
   const q = S.vq.toLowerCase();
-  const list = people.filter(p => (S.vf === 'all' || p.status === S.vf) && `${p.name} ${p.email} ${p.phone}`.toLowerCase().includes(q))
-    .sort((a, b) => (b.status === 'pending') - (a.status === 'pending') || a.name.localeCompare(b.name));
+  const list = people.filter(p => (S.vf === 'all' || (S.vf === 'look' ? needsLook(p) : p.status === S.vf)) && `${p.name} ${p.email} ${p.phone}`.toLowerCase().includes(q))
+    .sort((a, b) => timesRank(a) - timesRank(b) || a.name.localeCompare(b.name));
+  const groups = GROUPS.map(([k, label]) => [k, label, list.filter(p => p.status === k)]).filter(([, , ps]) => ps.length);
   const rate = toRate(S.ev).length, pend = list.filter(p => p.status === 'pending'), b = (act, i, label) => html`<button data-act="${act}">${icon(i, 18)}${label}</button>`;
-  return html`<div class="head page"><h1>Volunteers</h1><div class="row">${more('v-more', '', [event.applyOpen && b('copy-apply', 'copy', 'Copy application link'), b('import', 'upload', 'Import a list'), b('apply-open', event.applyOpen ? 'lock' : 'link', event.applyOpen ? 'Close applications' : 'Open applications')], { text: html`Invite${icon('chevron-down', 16)}` })}<button class="primary" data-act="new-person">${icon('user-plus', 18)}<span>Add<span class="wide-only"> a volunteer</span></span></button></div></div>
+  return html`<div class="head page"><h1>Volunteers</h1><div class="row">${more('v-more', '', [event.applyOpen && b('copy-apply', 'copy', 'Copy application link'), b('import', 'upload', 'Import a list'), people.some(unconfirmed) && b('invite-list', 'download', 'Invitation links'), b('apply-open', event.applyOpen ? 'lock' : 'link', event.applyOpen ? 'Close applications' : 'Open applications')], { text: html`Invite${icon('chevron-down', 16)}` })}<button class="primary" data-act="new-person">${icon('user-plus', 18)}<span>Add<span class="wide-only"> a volunteer</span></span></button></div></div>
   <div class="tools"><div class="search">${icon('search', 18)}<input id="vq" type="search" aria-label="Search volunteers" placeholder="Search name, email or phone" value="${S.vq}" data-input="vq"></div>
-    <div class="filters" role="group" aria-label="Show">${[['all', 'All', people.length], ['pending', 'To review', c('pending')], ['approved', 'Approved', c('approved')], ['declined', 'Declined', c('declined')], ['rate', 'To rate', rate]].filter(([k, , n]) => n || k === 'all' || k === S.vf).map(([k, l, n]) => html`<button class="f-${k}" data-act="vf" data-id="${k}" aria-pressed="${S.vf === k}"><b>${n}</b><span>${l}</span></button>`)}</div>
+    <div class="filters" role="group" aria-label="Show">${[['all', 'All', people.length], ['pending', 'To review', c('pending')], ['approved', 'Approved', c('approved')], ['declined', 'Declined', c('declined')], ['look', 'Needs a look', people.filter(needsLook).length], ['rate', 'To rate', rate]].filter(([k, , n]) => n || k === 'all' || k === S.vf).map(([k, l, n]) => html`<button class="f-${k}" data-act="vf" data-id="${k}" aria-pressed="${S.vf === k}"><b>${n}</b><span>${l}</span></button>`)}</div>
     ${S.vf === 'pending' && pend.length > 1 ? html`<button data-act="approve-all">${icon('check', 18)}Approve all ${pend.length}</button>` : ''}</div>
   ${event.applyOpen ? '' : html`<p class="hint closed">${icon('lock', 16)} Applications are closed.</p>`}
-  ${S.vf === 'rate' ? rateList(q) : list.length ? html`<div class="scroll"><table><thead><tr><th>Name</th><th>Prefers</th><th>Scheduled</th><th>Status</th></tr></thead><tbody>${list.map(p => {
+  ${S.vf === 'rate' ? rateList(q) : list.length ? html`<div class="scroll"><table><thead><tr><th>Name</th><th>Prefers</th><th>Scheduled</th><th>Status</th></tr></thead><tbody>${groups.map(([k, label, ps]) => html`${groups.length > 1 ? html`<tr class="group g-${k}"><th colspan="4" scope="rowgroup">${label} <span class="count">${ps.length}</span></th></tr>` : ''}${ps.map(p => {
     const h = assignedHours(S.ev, p.id), [lvl, label] = STATUS[p.status];
-    return html`<tr><td><div class="cell">${avatar(p.name)}<div><button class="link" data-act="person" data-id="${p.id}">${p.name}</button><div class="hint">${p.phone || p.email}</div></div></div></td><td data-l="Prefers">${prefName(p)}</td><td data-l="Scheduled" class="numc">${h ? `${+h.toFixed(1)} h` : '–'}</td>
+    return html`<tr><td><div class="cell">${avatar(p.name)}<div><div class="name-line"><button class="link" data-act="person" data-id="${p.id}">${p.name}</button>${availBadge(p)}</div><div class="hint">${unconfirmed(p) ? 'Not confirmed yet, ' : ''}${p.phone || p.email}</div></div></div></td><td data-l="Prefers">${prefName(p)}</td><td data-l="Scheduled" class="numc">${h ? `${+h.toFixed(1)} h` : '–'}</td>
       <td>${p.status === 'pending' ? html`<div class="row"><button class="sm primary" data-act="approve" data-id="${p.id}">Approve</button><button class="sm" data-act="decline" data-id="${p.id}">Decline</button></div>` : badge(lvl, label)}</td></tr>`;
-  })}</tbody></table></div>` : people.length ? html`<p class="calm">${thing('cup', 52)}Nobody matches.</p>` : html`<section class="empty">${thing('letter', 128)}<h1>No volunteers yet</h1><p>Share the application link, or import a list.</p><button class="primary big" data-act="copy-apply">${icon('copy', 20)}Copy application link</button></section>`}`;
+  })}`)}</tbody></table></div>` : people.length ? html`<p class="calm">${thing('cup', 52)}Nobody matches.</p>` : html`<section class="empty">${thing('letter', 128)}<h1>No volunteers yet</h1><p>Share the application link, or import a list.</p><button class="primary big" data-act="copy-apply">${icon('copy', 20)}Copy application link</button></section>`}`;
 }
 
 // ---- the check-in code: volunteers scan it themselves, so organizers only have to put it on display ----
@@ -361,10 +394,12 @@ function personPanel(id) {
     const mine = S.ev.assignments.filter(a => a.personId === p.id).map(a => ({ a, s: byId(S.ev.shifts, a.shiftId) })).sort((x, y) => x.s.start - y.s.start);
     return html`${closeBtn}<div class="cell lead-in">${avatar(p.name)}<div><h2>${p.name}</h2>${badge(lvl, label)}</div></div>
       <p><a href="mailto:${p.email}">${p.email}</a>${p.phone && html`<br><a href="tel:${p.phone}">${p.phone}</a>`}</p>
-      <p>Prefers: ${prefName(p)}<br>Available: ${availability(p)}</p>${p.notes && html`<p class="note">${p.notes}</p>`}
+      <p>Prefers: ${prefName(p)}<br>Available: ${availability(p)}</p>
+      ${p.availText && READ[p.availStatus] ? html`<p class="hint">${badge(...READ[p.availStatus])} They wrote “${p.availText}”.${p.availNote && p.availStatus !== 'confirmed' ? ` ${p.availNote}` : ''}</p>` : ''}
+      ${unconfirmed(p) ? html`<p class="hint">${icon('clock', 16)} Added from a list. They have not opened their personal link to confirm their details yet.</p>` : ''}${p.notes && html`<p class="note">${p.notes}</p>`}
       <h3>Shifts</h3>${mine.length ? html`<ul class="roster">${mine.map(({ a, s }) => html`<li><div class="who col"><button class="link" data-act="shift" data-id="${s.id}">${postOf(s).name}</button><span class="hint">${when(s.start, s.end)}, ${attendance(a, s).text}</span></div>${rateStars(a, s) || ''}</li>`)}</ul>` : html`<p class="hint">Not scheduled yet.</p>`}
       <div class="folds">${g?.shifts ? html`<details id="p-con"><summary>Contribution<span class="count">${g.level.name}</span></summary><div class="vcard contrib">${levelCard(g)}${stats(g)}<div class="minis">${g.badges.filter(b => b.at).map(b => medal(b.key, { size: 44, label: badgeOf(b.key).name }))}</div></div></details>` : ''}
-      ${p.status === 'approved' ? html`<details id="p-pass"><summary>Personal link</summary><button data-act="copy-pass" data-id="${p.id}">${icon('copy', 18)}Copy personal link</button><button class="quiet" data-act="reset-access" data-id="${p.id}">New link</button><p class="hint">The link opens ${p.name}'s own volunteer page. ${p.hasLogin ? 'They can also sign in with their email and password.' : 'They can set a password there to sign in without the link.'}</p></details>` : ''}</div>
+      ${p.status === 'approved' || unconfirmed(p) ? html`<details id="p-pass"><summary>Personal link</summary><button data-act="copy-pass" data-id="${p.id}">${icon('copy', 18)}Copy personal link</button><button class="quiet" data-act="reset-access" data-id="${p.id}">New link</button><p class="hint">The link opens ${p.name}'s own volunteer page. ${p.hasLogin ? 'They can also sign in with their email and password.' : 'They can set a password there to sign in without the link.'}</p></details>` : ''}</div>
       <footer class="row"><button data-act="edit-person" data-id="${p.id}">Edit</button>${p.status !== 'approved' ? html`<button class="primary" data-act="approve" data-id="${p.id}">Approve</button>` : ''}${p.status !== 'declined' ? html`<button class="danger" data-act="decline" data-id="${p.id}">Decline</button>` : ''}</footer>`;
   });
 }
@@ -426,26 +461,85 @@ function personForm(p) {
     <label>Notes<textarea name="notes" rows="2" maxlength="1000">${p?.notes}</textarea></label>`, p ? 'Save' : 'Add volunteer',
   f => api(p ? 'PATCH' : 'POST', p ? `/people/${p.id}` : `/events/${S.ev.event.id}/people`, { ...f, availStart: fromInput(f.availStart), availEnd: fromInput(f.availEnd) }));
 }
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+/** Downloads text as a file. */
+function download(name, text) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+/**
+ * Everyone's personal link with a ready message, as CSV for a spreadsheet or a mail merge. Phone numbers written with
+ * a country code also get a WhatsApp link that opens the chat with the message filled in. Nothing is sent by the app.
+ */
+function inviteList(people, name) {
+  const e = S.ev.event;
+  // A cell starting with = + - @ would run as a formula in a spreadsheet.
+  const cell = v => { const t = /^[=+\-@]/.test(v) ? `'${v}` : String(v); return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  const rows = [['Name', 'Email', 'Phone', 'Personal link', 'Message', 'WhatsApp link']];
+  for (const p of people) {
+    const link = address(`/pass/${p.token}`);
+    const msg = `Hello ${p.name.split(/\s+/)[0]}! You are on the volunteer list for ${e.name}. Please check your details and when you can help, here: ${link} (no account needed).`;
+    const digits = p.phone.replace(/\D/g, '').replace(/^00/, '');
+    const wa = /^\s*(\+|00)/.test(p.phone) && digits.length >= 8 ? `https://wa.me/${digits}?text=${encodeURIComponent(msg)}` : '';
+    rows.push([p.name, p.email, p.phone, link, msg, wa]);
+  }
+  download(`${name}.csv`, `\uFEFF${rows.map(r => r.map(cell).join(',')).join('\r\n')}\r\n`);
+}
+const timesLine = t => [t.ok && `${t.ok} read`, t.assumed && `${t.assumed} read with a guess`, t.needs_review && `${plural(t.needs_review, 'needs', 'need')} a look`, t.unread && `${t.unread} kept in their own words`].filter(Boolean).join(', ');
+
 function importDialog() {
   const eventId = S.ev.event.id;
-  let file = null, fields = [], status = 'pending', check = null, asked = null;
+  let file = null, fields = [], status = 'pending', check = null, asked = null, why = '';
+  const reads = new Map(); // availability text → what was read from it
   const d = openDialog(html`<button class="x" data-x aria-label="Close">${icon('x')}</button><h2>Import volunteers</h2>
     <label>CSV file<input type="file" accept=".csv,.tsv,.txt,text/csv"></label>
     <p class="hint">From Google Forms, Sheets or Excel: download or save the list as CSV. The first row must hold the column names.</p>
     <p class="error" role="alert"></p><div data-step></div>`);
   const step = $('[data-step]', d), err = $('.error', d);
-  const send = dryRun => api('POST', `/events/${eventId}/import`, { rows: toPeople(file.headers, file.rows, fields), status, dryRun });
+  const people = () => toPeople(file.headers, file.rows, fields);
+  const send = dryRun => api('POST', `/events/${eventId}/import`, { rows: people(), status, dryRun, tz: TZ });
+  /** Sends the distinct availability texts not read yet, a few at a time. Only the texts leave this page. */
+  async function readAll(me, box) {
+    const texts = [...new Set(people().map(x => x.availability.trim()).filter(Boolean))].filter(t => !reads.has(t));
+    for (let i = 0; i < texts.length && !why; i += 6) {
+      if (me !== asked) return;
+      box.innerHTML = html`<p class="calm">${icon('clock', 18)} Reading when people can help: ${i} of ${texts.length} different answers…</p>`;
+      try {
+        const r = await api('POST', `/events/${eventId}/availability`, { texts: texts.slice(i, i + 6), tz: TZ });
+        if (!r.reader) why = r.why;
+        for (const x of r.results) if (x.status) reads.set(x.text, x);
+      } catch (e) { why = e.message; }
+    }
+  }
+  /** What was understood, one line per different answer, the ones to look at first. */
+  function understood() {
+    const count = new Map();
+    for (const x of people()) { const t = x.availability.trim(); if (t) count.set(t, (count.get(t) || 0) + 1); }
+    const order = { needs_review: 0, assumed: 1, ok: 2 };
+    const list = [...count].sort(([a], [b]) => (order[reads.get(a)?.status] ?? -1) - (order[reads.get(b)?.status] ?? -1) || a.localeCompare(b));
+    return html`<details ${list.some(([t]) => reads.get(t)?.status === 'needs_review') ? 'open' : ''}><summary>See what was understood</summary><ul class="roster">${list.map(([t, n]) => {
+      const r = reads.get(t);
+      return html`<li><div class="who col"><b>“${t}”${n > 1 ? html` <span class="hint">${n} people</span>` : ''}</b><span class="hint">${r ? html`${badge(...READ[r.status])} ${r.slots.length && r.status !== 'needs_review' ? slotText(r.slots) : r.note}${r.slots.length && r.note && r.status !== 'needs_review' ? ` (${r.note})` : ''}` : 'Kept in their own words'}</span></div></li>`;
+    })}</ul><p class="hint">Times that need a look are not used: the app keeps their words and asks you before scheduling them. Everyone can correct their times from their personal link.</p></details>`;
+  }
   const preview = async () => {
     const me = asked = {}, box = $('[data-check]', step), go = $('[data-go]', step);
     go.disabled = true; check = null; err.textContent = '';
     if (!fields.includes('name') || !fields.includes('email')) { box.innerHTML = html`<p class="warn">Choose which columns hold the name and the email.</p>`; return; }
     try {
+      if (fields.includes('availability')) await readAll(me, box);
+      if (me !== asked) return;
       const r = await send(true);
       if (me !== asked) return;
       check = r;
+      const t = r.times, any = t.ok + t.assumed + t.needs_review + t.unread;
       box.innerHTML = html`<p><b>${plural(r.added, 'volunteer')} will be added.</b> ${r.skipped.length ? `${plural(r.skipped.length, 'row')} will be skipped.` : 'No rows will be skipped.'}</p>
         ${r.unknownPosts.length ? html`<p class="hint">These posts do not exist in this event, so they are kept in the notes: ${r.unknownPosts.join(', ')}.</p>` : ''}
-        ${fields.includes('availability') ? html`<p class="hint">Availability is kept in their own words. You will be asked to check it when you schedule them, until you set exact times.</p>` : ''}
+        ${any ? html`<p>When they can help: ${timesLine(t)}.</p>${reads.size ? understood() : ''}` : ''}
+        ${why ? html`<p class="hint">${why} You will be asked to check their availability when you schedule them, until you set exact times.</p>` : ''}
         ${r.skipped.length ? html`<details><summary>See skipped rows</summary><ul class="roster">${r.skipped.map(s => html`<li><div class="who col"><b>Row ${s.line}, ${s.name || 'no name'}</b><span class="hint">${s.reason}</span></div></li>`)}</ul></details>` : ''}`;
       go.textContent = `Import ${plural(r.added, 'volunteer')}`;
       go.disabled = !r.added;
@@ -489,10 +583,32 @@ function importDialog() {
       const r = await send(false);
       d.close();
       S.vf = status; S.vq = '';
-      toast(`${plural(r.added, 'volunteer')} imported`);
       await refresh();
+      importDone(r);
     } catch (x) { err.textContent = x.message; e.target.disabled = false; }
   });
+}
+/** After an import: they need their personal links, and the import can still be undone. */
+function importDone(r) {
+  const t = r.times, any = t.ok + t.assumed + t.needs_review + t.unread, batch = () => S.ev.people.filter(p => p.importBatch === r.batch && p.status !== 'declined');
+  const d = openDialog(html`<button class="x" data-x aria-label="Close">${icon('x')}</button><h2>${plural(r.added, 'volunteer')} imported</h2>
+    ${any ? html`<p>When they can help: ${timesLine(t)}.</p>` : ''}
+    <p>They do not need an account. Each one has a personal link where they confirm their details and when they can help, and later see their shifts.</p>
+    <p class="hint">The app does not send messages. Download the list: it has each person's link and a ready message, to send by email, or by WhatsApp from the link in the last column.</p>
+    <p class="error" role="alert"></p>
+    <div class="row end"><button data-undo>${icon('undo-2', 18)}Undo this import</button><button class="primary" data-list>${icon('download', 18)}Download invitation list</button></div>`, { cls: 'small' });
+  $('[data-x]', d).onclick = () => d.close();
+  $('[data-list]', d).onclick = () => inviteList(batch(), `invitations-${S.ev.event.name.replace(/[^\p{L}\p{N}]+/gu, '-')}`);
+  $('[data-undo]', d).onclick = async e => {
+    if (!await ask('Undo this import?', `The ${plural(r.added, 'volunteer')} it added are removed, except anyone who already has shifts or confirmed their details.`, 'Undo import', true)) return;
+    e.target.disabled = true;
+    try {
+      const u = await api('POST', `/events/${S.ev.event.id}/import/undo`, { batch: r.batch });
+      d.close();
+      toast(`${plural(u.removed, 'volunteer')} removed${u.kept ? `, ${u.kept} kept` : ''}`);
+      await refresh();
+    } catch (x) { $('.error', d).textContent = x.message; e.target.disabled = false; }
+  };
 }
 async function teamForm() {
   const team = await api('GET', '/team');
@@ -564,7 +680,9 @@ const ACT = {
   },
   choose: async (id, el) => {
     const old = Number(el.dataset.old), shiftId = +el.dataset.shiftId;
-    if (await assign(shiftId, +id, old ? { replaceId: old } : {}) && old) panel?.el.close();
+    if (!old) return assign(shiftId, +id);
+    const why = await replaceReason(byId(S.ev.assignments, old), byId(S.ev.shifts, shiftId), byId(S.ev.people, id));
+    if (why && await assign(shiftId, +id, { replaceId: old, ...why })) panel?.el.close();
   },
   fill: async id => { const r = await api('POST', `/shifts/${id}/fill`); toast(`${plural(r.added, 'person', 'people')} assigned${r.open ? `, ${plural(r.open, 'spot')} still open` : ''}`); },
   unassign: async id => { const p = byId(S.ev.people, byId(S.ev.assignments, id).personId); await api('DELETE', `/assignments/${id}`); toast(`${p.name} removed from the shift`); },
@@ -590,6 +708,7 @@ const ACT = {
     await api('DELETE', `/events/${e.id}`); closeForms(); localStorage.removeItem('event'); location.href = '/'; return false;
   },
   import: () => { importDialog(); return false; },
+  'invite-list': () => { inviteList(S.ev.people.filter(unconfirmed), 'invitations-not-confirmed'); return false; },
   'new-person': () => { personForm(); return false; },
   'edit-person': id => { personForm(byId(S.ev.people, id)); return false; },
   approve: id => review([+id], 'approved'),

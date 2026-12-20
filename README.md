@@ -11,6 +11,8 @@ Needs Node 24 or newer.
     npm run demo:phone  # the same, also open to phones on your network
     npm start        # your real, empty installation, stored in data/app.db
     npm test
+    npm run test:e2e      # browser tests (Playwright), in e2e/
+    npm run test:e2e:ui   # the same, step by step with screenshots, to watch them run
 
 Open http://localhost:3000. The demo has ready accounts for organizers and volunteers: see [DEMO-ACCOUNTS.md](DEMO-ACCOUNTS.md). With `npm start` the first visit asks you to create the first organizer account.
 
@@ -123,15 +125,38 @@ A post takes the colour of its worst current or upcoming shift. Alerts are calcu
 
 ## Importing volunteers
 
-Volunteers > Import a list reads CSV files from Google Forms, Sheets or Excel and shows what will happen before saving. Rows without a valid email are skipped. When an email repeats, the last row is used. People already in the event are left unchanged. Availability stays in each person's own words and needs a confirmation when scheduling until you set exact times.
+Volunteers > Import a list reads CSV files from Google Forms, Sheets or Excel and shows what will happen before saving. Rows without a valid email are skipped. When an email repeats, the last row is used. People already in the event are left unchanged.
+
+**Availability written in people's own words** ("sâmbătă 12-16", "dimineața", "nu pot sâmbătă", "depinde", in Romanian, English or Russian) is read by Claude Opus 5.5 at medium effort when the server has `ANTHROPIC_API_KEY` set (in Render or Vercel: the project's environment variables). Without it, `OPENROUTER_API_KEY` uses a model through [OpenRouter](https://openrouter.ai): `nvidia/nemotron-3.5-super-vl:free` by default, which is free but slower and rate-limited, and free models there may keep what they are sent. Set `OPENROUTER_MODEL` to choose another, for example `anthropic/claude-haiku-5.5`. Locally, put the key in `.env`: `npm start` and `npm run demo` read it. The import preview shows what was understood for each different answer:
+- **Read:** the time slots are used for scheduling.
+- **Read with a guess:** the slots are used, but the app asks before scheduling that person until they confirm. Automatic filling leaves them out until then.
+- **Needs a look:** their words are kept and the app asks before scheduling them, as without a key.
+
+Only the availability texts are sent, a few at a time, with phone numbers and emails removed: never names or other columns. Answers are checked before they are used (event days only, hours that make sense, inside the event) and kept in the database per text, so importing the same text again costs nothing. A person can have several slots ("Saturday 8–12, Sunday 8–12"), and only those count as free. Times you set by hand replace them. Without a key, the import works as before.
+
+After an import, **Download invitation list** gives a CSV with each person's personal link and a ready message, plus a WhatsApp link when the phone number has a country code. The app does not send messages itself. The same list, for everyone who has not confirmed yet, is under Invite > Invitation links. **Undo this import** removes everyone it added, except people who already have shifts or confirmed.
+
+Imported volunteers need no account. Their personal link opens a short check first: what they wrote, the times that were understood, which they can correct, and their phone number. They agree to how the organizers use their details, or say they do not want to volunteer, which declines them. After that the link is their volunteer page, as for everyone else.
+
+### Reading availability from the command line
+
+`scripts/parse-availability.js` does the same reading on a CSV file, without the app:
+
+```
+ant auth login        # or set ANTHROPIC_API_KEY
+npm run availability -- signups.csv --days 2027-05-15..2027-05-16 --hours 8-22 --dry-run   # shows what would be sent
+npm run availability -- signups.csv --days 2027-05-15..2027-05-16 --hours 8-22
+```
+
+It writes `signups.parsed.csv`, which is every row plus its status (`ok`, `assumed` or `needs_review`), its slots, and its earliest and latest time. It also writes `signups.review.csv`, the texts a coordinator should check. The answers are cached per text in `signups.availability-cache.json`. The model, the prompt and the words for morning, afternoon and evening (`PARTS_OF_DAY`) are in `availability.js`, shared with the app. These files hold volunteers' data, so git ignores them.
 
 ## Layout
 
-- `server.js` API, sign-in, live updates. `db.js` schema and queries.
+- `server.js` API, sign-in, live updates. `db.js` schema and queries. `availability.js` reading free-text availability with Claude.
 - `shared/rules.js` status, alerts, scheduling conflicts, candidate ranking.
 - `public/style.css` look and feel; rules in `design-system/MASTER.md`. Light by default; dark is in the account menu.
 - `public/app.js` organizer app. `public/volunteer.js` application form and volunteer app. `public/calendar.js` the calendar both use. `public/rewards.js` how badges and progress look.
 
 ## Deliberately left out
 
-Chat, analytics, AI and roles beyond these two. Every organizer account can manage every event. The app does not send email: organizers share personal links themselves.
+Chat, analytics and roles beyond these two. AI is used only to read availability on import, and only with a key. Every organizer account can manage every event. The app does not send email: organizers share personal links themselves.

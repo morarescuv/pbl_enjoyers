@@ -109,6 +109,51 @@ export async function passPage(token, said = null) {
     : html`<div class="row">${x.cover ? html`<button data-do="uncover" data-id="${x.id}">Stop looking</button>` : html`<button data-do="cover" data-id="${x.id}">${icon('repeat-2', 18)}Find a replacement</button>`}<button class="danger" data-do="cancel" data-id="${x.id}">I can't come</button></div>`);
   const ownState = x => (x.in ? html`<p class="ok-text">${icon('circle-check', 18)}You are checked in. Check-out happens by itself at ${clock(x.end)}</p>` : x.cover ? html`<p class="warn">Looking for a replacement. The shift is yours until someone takes it.</p>` : '');
 
+  // ---- added from an organizer's list: check the details once (see /confirm in server.js) ----
+  let slots = null; // what the form shows: [{ day, from: 'HH:MM', to: 'HH:MM' }], kept across redraws
+  const midnight = t => new Date(t).setHours(0, 0, 0, 0);
+  const hhmm = t => new Date(t).toTimeString().slice(0, 5);
+  const daysOf = e => { const out = []; for (const d = new Date(midnight(e.start)); d.getTime() < e.end; d.setDate(d.getDate() + 1)) out.push(d.getTime()); return out; };
+  const at = (dayMs, v) => { const [h, m] = v.split(':').map(Number); const d = new Date(dayMs); d.setHours(h, m, 0, 0); return d.getTime(); };
+  /** A time slot split into one row per day, as the form edits them. */
+  const toRows = list => list.flatMap(x => daysOf(p.event).filter(d => d < x.end && at(d, '23:59') > x.start)
+    .map(d => ({ day: d, from: hhmm(Math.max(x.start, d)), to: x.end >= at(d, '23:59') ? '23:59' : hhmm(x.end) })));
+  const needsCheck = () => p.imported && !p.imported.confirmed && p.status !== 'declined';
+  function confirmCard() {
+    const x = p.imported, days = daysOf(p.event);
+    slots ||= x.slots.length ? toRows(x.slots) : days.map(d => ({ day: d, from: hhmm(Math.max(p.event.start, at(d, '08:00'))), to: '22:00' }));
+    return html`<section class="panel confirm-card" id="confirm"><h2>${icon('user-check', 22)}Please check your details</h2>
+      <p>The organizers added you to ${p.event.name} from a sign-up form. Check that they understood you, so they plan your shifts at the right times. You do not need an account.</p>
+      <form id="cform">
+        <p class="hint">Email: ${x.email}</p>
+        <label>Phone <span class="opt">so they can reach you on the day</span><input name="phone" type="tel" maxlength="40" value="${x.phone}" autocomplete="tel"></label>
+        <fieldset><legend>When you can help</legend>
+          ${x.text ? html`<p class="hint">You wrote: “${x.text}”.${x.status === 'needs_review' ? ' We could not tell the times from this, so please set them.' : x.slots.length ? ' This is what we understood:' : ''}</p>` : ''}
+          <ul class="slot-rows">${slots.map((r, i) => html`<li><select data-slot="${i}" data-k="day" aria-label="Day">${days.map(d => html`<option value="${d}" ${d === r.day ? 'selected' : ''}>${day(d)}</option>`)}</select>
+            <input type="time" data-slot="${i}" data-k="from" value="${r.from}" aria-label="From" required><span>to</span><input type="time" data-slot="${i}" data-k="to" value="${r.to}" aria-label="Until" required>
+            <button type="button" class="quiet sm" data-do="slot-del" data-id="${i}" aria-label="Remove this time">${icon('x', 16)}</button></li>`)}</ul>
+          <button type="button" class="sm" data-do="slot-add">${icon('plus', 16)}Add a time</button>
+        </fieldset>
+        <label class="check"><input type="checkbox" name="agree" required><span>The organizers may use my name, email, phone and these times to plan and run this event.<span class="opt">You can ask them to delete your details at any time.</span></span></label>
+        <p class="error" role="alert"></p>
+        <div class="row"><button class="primary" type="submit">That's right</button><button type="button" class="quiet" data-do="optout">I don't want to volunteer</button></div>
+      </form></section>`;
+  }
+  function wireConfirm() {
+    const f = $('#cform');
+    if (!f) return;
+    f.addEventListener('input', e => { const t = e.target; if (t.dataset.slot) slots[t.dataset.slot][t.dataset.k] = t.dataset.k === 'day' ? Number(t.value) : t.value; });
+    onSubmit(f, async v => {
+      if (!slots.length) throw new Error('Add at least one time when you can help');
+      const list = slots.map(r => ({ start: at(r.day, r.from), end: r.to === '23:59' ? at(r.day, '23:59') + 60000 : at(r.day, r.to) }));
+      if (list.some(r => r.end <= r.start)) throw new Error('Each time must end after it starts');
+      await send('confirm', { phone: v.phone, slots: list, agree: v.agree === 'on' });
+      slots = null;
+      toast('Thank you. The organizers can plan with your times');
+      await load(true);
+    });
+  }
+
   const back = html`<a class="btn quiet back" href="#home">${icon('undo-2', 18)}Back</a>`;
   let moreXp = false, all = false;
   const opened = new Set();
@@ -134,7 +179,7 @@ export async function passPage(token, said = null) {
       const card = x => html`<article class="panel vcard"><h3 class="named" style="margin:0">${named(x.postId)}</h3><p class="slot">${icon('clock', 16)}${when(x.start, x.end)}</p>${x.location && html`<p class="slot">${icon('map-pin', 16)}${x.location}</p>`}${x.notes && html`<p class="hint">${x.notes}</p>`}${ownState(x)}${ownActions(x)}</article>`;
       const lead = next.filter((x, i) => !i || x.cover), rest = next.filter(x => !lead.includes(x));
       return html`<section class="hero play me"><div class="say">${portrait(p.name, p.progress.level.number)}<div><p class="when">${p.name}</p><h1>${!n ? 'You have no shifts yet' : n.in ? `You are at ${n.post}` : n.start <= now ? `${n.post} is waiting for you` : `${n.post} in ${duration(n.start - now)}`}</h1>${pick}</div></div>${scene('peek', mates())}</section>
-        ${placedBanner()}${urgentBanner()}
+        ${needsCheck() ? confirmCard() : ''}${placedBanner()}${urgentBanner()}
         ${next.length ? html`<section><h2>${next.length > 1 ? 'My next shift' : 'My shift'}</h2><div class="cards">${lead.map(card)}</div>
           ${rest.length ? html`<details id="more-shifts" class="rest"><summary>${icon('calendar-range', 18)}${rest.length === 1 ? '1 more shift' : `${rest.length} more shifts`}</summary><div class="cards">${rest.map(card)}</div></details>` : ''}</section>` : ''}
         ${help.length ? html`<section><h2>Can you help someone?</h2><div class="cards">${help.slice(0, 2).map(s => html`<article class="panel vcard"><h3 class="named" style="margin:0">${named(s.postId)}</h3><p class="slot">${icon('clock', 16)}${when(s.start, s.end)}</p><div class="row"><button class="primary" data-do="open" data-id="${s.id}">Take over from ${view(s).swap.name}</button></div></article>`)}</div></section>` : ''}
@@ -233,8 +278,9 @@ export async function passPage(token, said = null) {
     const now = tab();
     document.title = `${p.status === 'approved' ? TABS[now]?.[1] || SUB[now] : p.name}, ${p.event.name}`;
     if (p.status !== 'approved') {
-      app.innerHTML = html`${top_(p.event.name, where(p.event))}<main class="narrow">${p.status === 'pending' ? html`<div class="panel notice">${portrait(p.name)}<h2>Thank you, we got your application</h2><p>Once the organizers approve it, you can choose shifts in the calendar and see all the information here.</p></div>` : html`<div class="panel"><h2>Not needed this time</h2><p>The organizers could not place you at this event. Thank you for offering to help.</p></div>`}
+      app.innerHTML = html`${top_(p.event.name, where(p.event))}<main class="narrow">${needsCheck() ? confirmCard() : p.status === 'pending' && p.imported ? html`<div class="panel notice">${portrait(p.name)}<h2>Thank you, your details are confirmed</h2><p>Once the organizers approve you, you can choose shifts in the calendar and see all the information here.</p></div>` : p.status === 'pending' ? html`<div class="panel notice">${portrait(p.name)}<h2>Thank you, we got your application</h2><p>Once the organizers approve it, you can choose shifts in the calendar and see all the information here.</p></div>` : p.imported ? html`<div class="panel"><h2>You are off the list</h2><p>The organizers know you will not volunteer at ${p.event.name}. Thank you for telling them. If you change your mind, contact them.</p></div>` : html`<div class="panel"><h2>Not needed this time</h2><p>The organizers could not place you at this event. Thank you for offering to help.</p></div>`}
         <button data-do="copy">${icon('copy', 18)}Copy the link to this page</button></main>`;
+      wireConfirm();
       return;
     }
     const b = $('#board'), pos = b && [b.scrollLeft, b.scrollTop], focus = document.activeElement?.dataset, again = focus?.do && `[data-do="${focus.do}"]${focus.id ? `[data-id="${focus.id}"]` : ''}`;
@@ -246,6 +292,7 @@ export async function passPage(token, said = null) {
     if (pos && $('#board')) [$('#board').scrollLeft, $('#board').scrollTop] = pos;
     if (again) $(again)?.focus({ preventScroll: true });
     if (now === 'home') {
+      wireConfirm();
       wirePassword(app);
       onSubmit($('#pwform'), async f => { await send('password', f); toast('Password saved'); await load(true); });
     }
@@ -258,7 +305,7 @@ export async function passPage(token, said = null) {
     const s = JSON.stringify([p, team]), fresh = s !== raw;
     raw = s;
     // Never redraw under someone who is typing a password.
-    if (force || (fresh && !$('#pwform')?.contains(document.activeElement))) draw();
+    if (force || (fresh && !$('#pwform')?.contains(document.activeElement) && !$('#cform')?.contains(document.activeElement))) draw();
     celebrate();
   }
   /** One quiet thank-you per new badge, and only on the personal pages, never while someone is busy with a shift. */
@@ -310,6 +357,12 @@ export async function passPage(token, said = null) {
     'placed-no': async id => {
       if (!await ask("Can't take this shift?", 'No problem. The spot is offered to someone else.', "I can't", true)) return '';
       await send('placed', { id, answer: 'no' }); return 'Thanks for telling us';
+    },
+    'slot-add': () => { const l = slots.at(-1); slots.push({ day: l?.day ?? midnight(p.event.start), from: '08:00', to: '12:00' }); draw(); },
+    'slot-del': i => { slots.splice(i, 1); draw(); },
+    optout: async () => {
+      if (!await ask("Don't want to volunteer?", `You are taken off the list for ${p.event.name}, and the organizers see that you said no. Thank you for letting them know.`, 'Take me off the list', true)) return '';
+      await send('optout'); return 'You are off the list';
     },
     uncover: async id => { await send('cover', { id, want: false }); return 'You are keeping this shift'; },
     cancel: async id => {

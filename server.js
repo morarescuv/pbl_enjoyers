@@ -6,9 +6,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { extname, join, sep } from 'node:path';
 import { openDb } from './db.js';
 import { FILL_MODES, plan, allOptions, pairKey } from './shared/planner.js';
-import { HOUR, EARLY, MIN, SOON, ON_TO_NEXT, URGENT_REASONS, INCIDENT_KINDS, kindOfIncident, checkAssign, candidates, findClash, phase, covers, isPresent, dueAt, urgentShifts, deskCheck } from './shared/rules.js';
+import { HOUR, EARLY, MIN, SOON, ON_TO_NEXT, URGENT_REASONS, INCIDENT_KINDS, kindOfIncident, checkAssign, candidates, findClash, replaceReasons, phase, covers, isPresent, dueAt, urgentShifts, deskCheck } from './shared/rules.js';
 import { progress, ranking, verified, SHOWCASE, STARS } from './shared/rewards.js';
 import { plain } from './shared/csv.js';
+import { MODEL, OPENROUTER_MODEL, askClaude, askOpenRouter, fingerprint, keyOf, parseAll, windowFor, inEvent, zoneOf } from './availability.js';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
 const SESSION_MS = 14 * 24 * HOUR;
@@ -70,8 +71,35 @@ const strong = p => need(typeof p === 'string' && p.length >= 8 && p.length <= 2
 // Rendered in the reader's own time zone by the client.
 const span = s => `[[${s.start}|${s.end}]]`;
 
-/** `publicUrl` is the address phones can reach, used in QR codes and links when the app is open on localhost. */
-export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_PROXY === '1' } = {}) {
+/**
+ * Reads one availability text (availability.js): with Claude when the server has ANTHROPIC_API_KEY, else through
+ * OpenRouter with OPENROUTER_API_KEY (model: OPENROUTER_MODEL, a free one by default). Without either, imports keep
+ * availability in the person's own words, as before. The reader names its model, so answers are cached per model.
+ */
+function claudeReader() {
+  const { OPENROUTER_API_KEY: orKey, OPENROUTER_MODEL: orModel } = process.env;
+  if (!process.env.ANTHROPIC_API_KEY && orKey) {
+    const model = orModel || OPENROUTER_MODEL;
+    return Object.assign((text, ev) => askOpenRouter(text, ev, { key: orKey, model }), { model });
+  }
+  if (!process.env.ANTHROPIC_API_KEY) return null;
+  let client = null;
+  return Object.assign(async (text, ev) => {
+    const { default: Anthropic } = await import('@anthropic-ai/sdk');
+    client ||= new Anthropic({ timeout: 25_000, maxRetries: 1 });
+    try { return await askClaude(client, text, ev); } catch (e) {
+      // Errors that would repeat for every text stop the whole batch.
+      if ([Anthropic.AuthenticationError, Anthropic.PermissionDeniedError, Anthropic.NotFoundError, Anthropic.BadRequestError].some(E => e instanceof E)) e.fatal = true;
+      throw e;
+    }
+  }, { model: MODEL });
+}
+
+/**
+ * `publicUrl` is the address phones can reach, used in QR codes and links when the app is open on localhost.
+ * `readAvailability(text, eventWindow)` reads one availability text; tests pass a stand-in, null turns reading off.
+ */
+export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_PROXY === '1', readAvailability = claudeReader() } = {}) {
   // Behind a host's proxy every visitor has the proxy's address, so the sign-in limits need the forwarded one.
   // Only for such hosts: anywhere else a visitor could invent it. The limit per email address holds either way.
   const ipOf = req => (trustProxy && (req.headers['x-forwarded-for'] || '').split(',')[0].trim().slice(0, 64)) || req.socket.remoteAddress;
@@ -79,8 +107,9 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
   const streams = new Map(); // eventId -> Set(res)
   const hits = new Map();
   const routes = [];
-  const route = (method, path, fn, open = false) =>
-    routes.push({ method, re: new RegExp(`^${path.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), fn, open });
+  // `own`: the route waits for something slow (the Claude API) and calls `save` itself, so no transaction is held meanwhile.
+  const route = (method, path, fn, open = false, own = false) =>
+    routes.push({ method, re: new RegExp(`^${path.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), fn, open, own });
 
   let attempts = null; // with a shared database: what the current request counts, see `save`
   function limit(key, max, ms = 10 * MIN) {
@@ -424,9 +453,44 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     db.log(st.event.id, c.user.name, 'volunteer', `added the volunteer ${p.name}`);
     return { id: p.id, changed: st.event.id };
   });
+  // ---- reading availability: what people wrote, turned into time slots (availability.js) ----
+  const READ_BATCH = 6; // texts per request, read side by side, so one request stays well inside a host's time limit
+  const windowOf = (event, tz) => { try { return windowFor(event, tz); } catch { return null; } };
+  const cachedRead = (fp, key) => { const r = db.get('SELECT result FROM availability_cache WHERE fp = ? AND key = ?', fp, key); return r ? JSON.parse(r.result) : null; };
+  /** For one event and time zone: text → what was read from it, in the event's moments, or null if nobody read it yet. */
+  function reader(event, tz) {
+    const ev = windowOf(event, tz), fp = ev && fingerprint(ev, readAvailability?.model);
+    return text => { const k = keyOf(text), r = fp && k && cachedRead(fp, k); return r ? inEvent(r, event, tz) : null; };
+  }
+  // The import screen sends the distinct texts here first, a few at a time. Only the texts go to Claude, never names,
+  // emails or phone numbers. Answers are kept, so the import itself and any later import of the same text need no call.
+  route('POST', '/api/events/:id/availability', async c => {
+    const st = stateOf(c.p.id), tz = zoneOf(c.body.tz), texts = c.body.texts;
+    need(Array.isArray(texts) && texts.length <= READ_BATCH && texts.every(t => typeof t === 'string' && t.length <= 300), `Send up to ${READ_BATCH} texts of up to 300 characters`);
+    const ev = windowOf(st.event, tz);
+    if (!ev) return { reader: false, why: 'Availability can be read automatically for events of up to 14 days.', results: [] };
+    const fp = fingerprint(ev, readAvailability?.model), known = {};
+    for (const t of texts) { const k = keyOf(t), r = k && !known[k] && cachedRead(fp, k); if (r) known[k] = r; }
+    const missing = texts.filter(t => keyOf(t) && !known[keyOf(t)]);
+    let failed = 0;
+    if (missing.length) {
+      if (!readAvailability) return { reader: false, why: 'No API key (ANTHROPIC_API_KEY or OPENROUTER_API_KEY) is set on the server, so availability stays in their own words.', results: [] };
+      limit(`read:${c.user.id}`, 600, HOUR);
+      const fresh = {};
+      try {
+        await parseAll(missing, ev, { ask: t => readAvailability(t, ev), cache: fresh, concurrency: READ_BATCH, onResult: (_, r) => { if (r.failed) failed++; } });
+      } catch (e) { throw new Fail(502, `${readAvailability.model || MODEL} could not be used: ${e.message}. Check the API key on the server.`); }
+      if (Object.keys(fresh).length) {
+        await save(() => { for (const [k, r] of Object.entries(fresh)) db.run('INSERT OR REPLACE INTO availability_cache (fp, key, result, at) VALUES (?,?,?,?)', fp, k, JSON.stringify(r), Date.now()); });
+      }
+      Object.assign(known, fresh);
+    }
+    return { reader: true, failed, results: texts.map(t => (known[keyOf(t)] ? { text: t, ...inEvent(known[keyOf(t)], st.event, tz) } : { text: t, status: '' })) };
+  }, false, true);
+
   // With dryRun the same checks run and nothing is saved, so the preview always matches the import.
   route('POST', '/api/events/:id/import', c => {
-    const st = stateOf(c.p.id), { rows, status, dryRun } = c.body;
+    const st = stateOf(c.p.id), { rows, status, dryRun } = c.body, read = reader(st.event, zoneOf(c.body.tz));
     need(['pending', 'approved'].includes(status), 'Choose how to add them');
     need(Array.isArray(rows) && rows.length, 'The file has no rows to import');
     need(rows.length <= 2000, 'Import at most 2000 rows at a time');
@@ -443,26 +507,45 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
         need(!known.has(v[1]), 'Already registered for this event');
         need(last.get(v[1]) === x, `Same email as row ${Number(last.get(v[1]).line)}, which is used instead`);
         if (extra) posts.add(String(x.post));
-        good.push([...v, availText]);
+        good.push({ v: [...v, availText], got: availText ? read(availText) : null });
       } catch (e) {
         if (!(e instanceof Fail)) throw e;
         skipped.push({ line: Number(x?.line) || 0, name: String(x?.name ?? '').slice(0, 120), reason: e.message });
       }
     }
-    const out = { added: good.length, skipped, unknownPosts: [...posts].slice(0, 20) };
+    const times = { ok: 0, assumed: 0, needs_review: 0, unread: 0 };
+    for (const { v, got } of good) if (v[7]) times[got ? got.status : 'unread']++;
+    const out = { added: good.length, skipped, unknownPosts: [...posts].slice(0, 20), times };
     if (dryRun !== false) return out;
     need(good.length, 'There is nobody new to import', 409);
-    for (const v of good) {
-      db.run(`INSERT INTO people (event_id, name, email, phone, preferred_post_id, avail_start, avail_end, notes, avail_text, status, token, created)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, st.event.id, ...v, status, token(), Date.now());
+    const batch = token(6);
+    for (const { v, got } of good) {
+      // Times that need review are not used: the person's own words stay, and the app asks before scheduling them.
+      const slots = got && got.status !== 'needs_review' ? got.slots : [];
+      const from = slots.length ? Math.min(...slots.map(x => x.start)) : v[4], to = slots.length ? Math.max(...slots.map(x => x.end)) : v[5];
+      db.run(`INSERT INTO people (event_id, name, email, phone, preferred_post_id, avail_start, avail_end, notes, avail_text, avail_slots, avail_status, avail_note, import_batch, status, token, created)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, st.event.id, v[0], v[1], v[2], v[3], from, to, v[6], v[7],
+      slots.length ? JSON.stringify(slots.map(x => [x.start, x.end])) : '', got?.status || '', got?.note || '', batch, status, token(), Date.now());
     }
     db.log(st.event.id, c.user.name, 'volunteer', `imported ${good.length} volunteer(s) from a file as ${status === 'approved' ? 'approved' : 'to review'}, ${skipped.length} row(s) skipped`);
-    return { ...out, changed: st.event.id };
+    return { ...out, batch, changed: st.event.id };
+  });
+  // Undo an import: everyone it added goes, except people who already have shifts or confirmed their details.
+  route('POST', '/api/events/:id/import/undo', c => {
+    const st = stateOf(c.p.id), batch = String(c.body.batch ?? ''), mine = st.people.filter(p => batch && p.importBatch === batch);
+    need(mine.length, 'This import has already been undone', 404);
+    const busy = new Set(st.assignments.map(a => a.personId)), gone = mine.filter(p => !busy.has(p.id) && !p.confirmedAt);
+    for (const p of gone) db.run('DELETE FROM people WHERE id = ?', p.id);
+    const kept = mine.length - gone.length;
+    db.log(st.event.id, c.user.name, 'volunteer', `undid an import: removed ${gone.length} volunteer(s)${kept ? `, kept ${kept} who already have shifts or confirmed` : ''}`);
+    return { removed: gone.length, kept, changed: st.event.id };
   });
   route('PATCH', '/api/people/:id', c => {
     const { st, person } = ofPerson(c.p.id), v = personBody(c.body, st);
     need(!st.people.some(p => p.id !== person.id && p.email === v[1]), 'Another volunteer already uses that email', 409);
     db.run('UPDATE people SET name=?, email=?, phone=?, preferred_post_id=?, avail_start=?, avail_end=?, notes=? WHERE id=?', ...v, person.id);
+    // Times set by hand replace the slots read from what they wrote.
+    if (v[4] !== person.availStart || v[5] !== person.availEnd) db.run("UPDATE people SET avail_slots = '', avail_status = '', avail_note = '' WHERE id = ?", person.id);
     if (v[1] !== person.email) { // a corrected address takes what was earned at this event along
       db.run('UPDATE contributions SET email = ? WHERE email = ? AND event_key = ?', v[1], person.email, st.event.slug);
       db.run('INSERT OR IGNORE INTO profiles (email, ranked, showcase) SELECT ?, ranked, showcase FROM profiles WHERE email = ?', v[1], person.email);
@@ -512,6 +595,10 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
       need(old.shiftId === shift.id, 'That person is not on this shift');
       need(!old.checkedInAt, 'They have already checked in. Check them out first, then fill the open spot.', 409);
       need(old.personId !== person.id, 'Choose someone else');
+      // Replacing someone does not mean they did not come: the organizer says why, from what can be true right now.
+      const ok = replaceReasons(old, shift, now).map(r => r[0]);
+      need(c.body.reason, 'Say why they are replaced');
+      need(ok.includes(c.body.reason), c.body.reason === 'noshow' ? 'They are not late yet, so nobody can say they did not come' : 'Choose why they are replaced', c.body.reason === 'noshow' ? 409 : 400);
     }
     const { blocks, warnings } = checkAssign(st, person, shift, now, oldId);
     need(!blocks.length, blocks.join('. '), 409);
@@ -522,10 +609,25 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
       db.run('DELETE FROM assignments WHERE id = ?', old.id);
       db.log(st.event.id, c.user.name, 'schedule', `moved ${person.name} from ${pick(st.posts, from.postId).name}, ${span(from)} to ${where}`, post.id);
     } else if (c.body.replaceId) {
-      // Once a shift has started, keep the record that the original person never came.
-      if (phase(shift, now) === 'live') db.run('UPDATE assignments SET no_show = 1 WHERE id = ?', old.id);
-      else db.run('DELETE FROM assignments WHERE id = ?', old.id);
-      db.log(st.event.id, c.user.name, 'schedule', `replaced ${pick(st.people, old.personId).name} with ${person.name} at ${where}`, post.id);
+      const was = pick(st.people, old.personId).name, note = String(c.body.note ?? '').trim().slice(0, 120), live = phase(shift, now) === 'live';
+      let why;
+      if (c.body.reason === 'noshow') {
+        // Late and not here: the record that they did not come stays, and counts as a missed shift.
+        db.run('UPDATE assignments SET no_show = 1 WHERE id = ?', old.id);
+        why = 'who did not come';
+      } else if (c.body.reason === 'cant') {
+        // They let the organizers know. Under way, the record stays as an excused absence, which counts against nobody;
+        // before the start the spot is simply freed, and they are not offered this shift again.
+        const text = note || 'Told the organizers they cannot come';
+        if (live) db.run('UPDATE assignments SET no_show = 1, wants_cover = 0, urgent_at = ?, urgent_reason = ?, urgent_by = ? WHERE id = ?', now, text, c.user.name, old.id);
+        else db.run('DELETE FROM assignments WHERE id = ?', old.id);
+        db.run('INSERT OR IGNORE INTO fill_rejections (event_id, sig, at, by) VALUES (?,?,?,?)', st.event.id, pairKey(old.personId, shift.id), now, c.user.name);
+        why = `who cannot come (${text})`;
+      } else {
+        db.run('DELETE FROM assignments WHERE id = ?', old.id);
+        why = `because of a change of plans${note ? ` (${note})` : ''}`;
+      }
+      db.log(st.event.id, c.user.name, 'schedule', `replaced ${was}, ${why}, with ${person.name} at ${where}`, post.id);
     } else {
       db.log(st.event.id, c.user.name, 'schedule', `assigned ${person.name} to ${where}`, post.id);
     }
@@ -688,6 +790,11 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
   route('GET', '/api/public/pass/:token', c => {
     const { st, person } = byToken(c.p.token), now = Date.now(), { event } = st;
     const out = { base: baseFor(c), event: { name: event.name, location: event.location, start: event.start, end: event.end }, name: person.name, status: person.status, hasLogin: !!person.hasLogin, posts: [], shifts: [], calendar: [] };
+    // Added from an organizer's list: they check what was understood and agree to its use, once.
+    if (person.importBatch) {
+      out.imported = { confirmed: !!person.confirmedAt, email: person.email, phone: person.phone, text: person.availText, status: person.availStatus,
+        slots: person.availSlots.length ? person.availSlots : person.availStart != null || person.availEnd != null ? [{ start: person.availStart ?? event.start, end: person.availEnd ?? event.end }] : [] };
+    }
     if (person.status !== 'approved') return out;
     out.progress = progressOf(person.email);
     Object.assign(out.event, Object.fromEntries(INFO.map(([k]) => [k, event[k]])), { selfSignup: event.selfSignup });
@@ -827,6 +934,35 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     };
     return { ranked: profileOf(person.email).ranked, event: board(st.event.slug), all: board(null) };
   }, true);
+  route('POST', '/api/public/pass/:token/confirm', c => {
+    const { st, person } = byToken(c.p.token), { event } = st;
+    limit(`confirm:${person.id}`, 30);
+    need(person.importBatch, 'There is nothing to confirm here', 404);
+    need(person.status !== 'declined', 'You are not on this event any more', 409);
+    need(c.body.agree === true, 'Please agree to how the organizers use your details');
+    need(Array.isArray(c.body.slots) && c.body.slots.length && c.body.slots.length <= 30, 'Add at least one time when you can help');
+    const slots = c.body.slots.map(x => ({ start: time(x?.start, 'Start'), end: time(x?.end, 'End') }));
+    need(slots.every(x => x.end > x.start), 'Each time must end after it starts');
+    const inside = slots.map(x => ({ start: Math.max(x.start, event.start), end: Math.min(x.end, event.end) })).filter(x => x.start < x.end).sort((a, b) => a.start - b.start);
+    need(inside.length, 'Choose times during the event');
+    const merged = [];
+    for (const x of inside) { const l = merged.at(-1); if (l && x.start <= l.end) l.end = Math.max(l.end, x.end); else merged.push({ ...x }); }
+    const phone = c.body.phone === undefined ? person.phone : str(c.body.phone, 'Phone', { optional: true, max: 40 });
+    db.run("UPDATE people SET phone = ?, avail_slots = ?, avail_start = ?, avail_end = ?, avail_status = 'confirmed', avail_note = '', confirmed_at = ? WHERE id = ?",
+      phone, JSON.stringify(merged.map(x => [x.start, x.end])), merged[0].start, merged.at(-1).end, Date.now(), person.id);
+    db.log(st.event.id, person.name, 'volunteer', `confirmed their details and when they can help: ${merged.map(span).join(', ')}`);
+    return { changed: st.event.id };
+  }, true);
+  // Someone on an imported list who does not want to take part. They are declined, and left out of invitation lists.
+  route('POST', '/api/public/pass/:token/optout', c => {
+    const { st, person } = byToken(c.p.token), now = Date.now();
+    need(person.status !== 'declined', 'You are already off this event', 409);
+    const ahead = st.assignments.filter(a => a.personId === person.id && !a.noShow && !a.checkedOutAt && phase(pick(st.shifts, a.shiftId), now) !== 'ended');
+    need(!ahead.length, 'You still have shifts. Give them up first, or call the organizer.', 409);
+    db.run("UPDATE people SET status = 'declined' WHERE id = ?", person.id);
+    db.log(st.event.id, person.name, 'volunteer', 'said they do not want to volunteer at this event');
+    return { changed: st.event.id };
+  }, true);
   route('POST', '/api/public/pass/:token/password', c => {
     const { person } = byToken(c.p.token), old = db.get('SELECT pass FROM people WHERE id = ?', person.id).pass;
     limit(`vpass:${person.id}`, 10);
@@ -892,7 +1028,7 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
         const ctx = { req, res, url, user, sid, ip: ipOf(req), p: m.groups || {} };
         if (req.method === 'GET') return json(res, 200, r.fn(ctx));
         ctx.body = await readBody(req, url.pathname.endsWith('/import') ? 3_000_000 : undefined);
-        const { changed: id, ...out } = await save(() => r.fn(ctx));
+        const { changed: id, ...out } = await (r.own ? r.fn(ctx) : save(() => r.fn(ctx)));
         if (id) { changed(id); await settle(id); }
         return json(res, 200, out);
       }

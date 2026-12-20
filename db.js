@@ -66,6 +66,11 @@ CREATE TABLE IF NOT EXISTS fill_rejections (
   event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE, sig TEXT NOT NULL, at INTEGER NOT NULL, by TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (event_id, sig)
 );
+-- What the model understood of an availability text, per event window (the fingerprint), so each text is read once.
+-- See availability.js. Holds only the text and the answer, never who wrote it.
+CREATE TABLE IF NOT EXISTS availability_cache (
+  fp TEXT NOT NULL, key TEXT NOT NULL, result TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (fp, key)
+);
 CREATE TABLE IF NOT EXISTS profiles (email TEXT PRIMARY KEY, ranked INTEGER NOT NULL DEFAULT 1, showcase TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS activity_event ON activity(event_id, id);
 CREATE INDEX IF NOT EXISTS assignments_person ON assignments(person_id);
@@ -95,6 +100,13 @@ export const COLUMNS = [
   ['assignments', 'auto_out', 'INTEGER NOT NULL DEFAULT 0'],      // 1 when the app checked them out at the end of the shift
   ['events', 'door', "TEXT NOT NULL DEFAULT ''"],                // the secret in the check-in code on display; empty until it is first shown
   ['assignments', 'moved_from', 'INTEGER'],                       // the shift a swap moved them from
+  // Availability read from what they wrote: a JSON list of [start, end], and how sure it is (see availability.js):
+  // ok, assumed, needs_review, or confirmed once the volunteer checked it. avail_start/avail_end keep the whole span.
+  ['people', 'avail_slots', "TEXT NOT NULL DEFAULT ''"],
+  ['people', 'avail_status', "TEXT NOT NULL DEFAULT ''"],
+  ['people', 'avail_note', "TEXT NOT NULL DEFAULT ''"],
+  ['people', 'import_batch', "TEXT NOT NULL DEFAULT ''"],        // the import that added them, so it can be undone
+  ['people', 'confirmed_at', 'INTEGER'],                         // an imported volunteer checked their details and agreed to their use
 ];
 
 export function openDb(file) {
@@ -146,8 +158,10 @@ export function openDb(file) {
     const shifts = db.all(`SELECT s.id, s.post_id AS postId, s.start, s.end, s.needed FROM shifts s
       JOIN posts p ON p.id = s.post_id WHERE p.event_id = ? ORDER BY s.start, s.id`, eventId);
     const people = db.all(`SELECT id, name, email, phone, status, preferred_post_id AS preferredPostId,
-      avail_start AS availStart, avail_end AS availEnd, avail_text AS availText, notes, token, created, pass <> '' AS hasLogin
+      avail_start AS availStart, avail_end AS availEnd, avail_text AS availText, avail_slots AS availSlots, avail_status AS availStatus, avail_note AS availNote,
+      import_batch AS importBatch, confirmed_at AS confirmedAt, notes, token, created, pass <> '' AS hasLogin
       FROM people WHERE event_id = ? ORDER BY name COLLATE NOCASE`, eventId);
+    for (const p of people) p.availSlots = p.availSlots ? JSON.parse(p.availSlots).map(([start, end]) => ({ start, end })) : [];
     const assignments = db.all(`SELECT a.id, a.shift_id AS shiftId, a.person_id AS personId,
       a.checked_in_at AS checkedInAt, a.checked_out_at AS checkedOutAt, a.no_show AS noShow, a.created, a.wants_cover AS wantsCover, a.rating,
       a.urgent_at AS urgentAt, a.urgent_reason AS urgentReason, a.urgent_by AS urgentBy,
