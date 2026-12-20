@@ -62,3 +62,28 @@ test('import a list, read availability, download invitations, and the volunteer 
   await expect(phone.getByRole('heading', { name: 'Thank you, your details are confirmed' })).toBeVisible();
   expect((await ev.state()).people.find(p => p.id === ana.id).availStatus).toBe('confirmed');
 });
+
+test('a messy list: columns in Russian, duplicates, a broken email and one phone for two people', async ({ page }) => {
+  const ev = await makeEvent(page);
+  await page.goto(`/e/${ev.id}/volunteers`);
+  await page.getByText('Invite').click();
+  await page.getByRole('button', { name: 'Import a list' }).click();
+  const csv = ['Фамилия,Имя,Почта,Телефон,Когда вы можете помочь?,Einsatzwunsch', 'Попа,Анна,anna@example.test,069000001,весь день,Gate', 'Попа,Анна,anna.popa@example.test,+373 69 000 001,,', 'Попа,Ион,ion@example.test,069000001,утром,', 'Руссу,Олег,oleg@gmial.com,069000009,depinde,', 'Лунгу,Вера,vera@gmail,,весь день,'].join('\n');
+  await page.getByLabel('CSV file').setInputFiles({ name: 'список.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) });
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByText('The AI matched 1 column from the name.')).toBeVisible();
+  await expect(dialog.getByLabel('Einsatzwunsch')).toHaveValue('post');
+  await expect(dialog.getByLabel('Фамилия')).toHaveValue('last');
+  await expect(dialog.getByText('3 volunteers will be added. 1 row will be skipped. 1 duplicate row merged.')).toBeVisible();
+  await expect(dialog.getByText('Please check (3)')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Same person' }).click();
+  await expect(dialog.getByText('2 volunteers will be added. 1 row will be skipped. 2 duplicate rows merged.')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Undo' }).click();
+  await dialog.getByRole('button', { name: 'Use all 2 suggested emails' }).click();
+  await expect(dialog.getByText('4 volunteers will be added. No rows will be skipped. 1 duplicate row merged.')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Import 4 volunteers' }).click();
+  await expect(page.getByRole('heading', { name: '4 volunteers imported' })).toBeVisible();
+  const people = (await ev.state()).people;
+  expect(people.map(p => p.email).sort()).toEqual(['anna.popa@example.test', 'ion@example.test', 'oleg@gmail.com', 'vera@gmail.com']);
+  expect(people.find(p => p.email === 'anna.popa@example.test')).toMatchObject({ name: 'Анна Попа', availText: 'весь день', availStatus: 'ok' });
+});

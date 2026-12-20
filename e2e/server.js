@@ -15,6 +15,8 @@ const port = Number(process.env.E2E_PORT) || 3210;
 const readAvailability = async (text, ev) => (/depinde/i.test(text) && !/depinde/i.test(ev.about?.notes)
   ? { status: 'needs_review', slots: [], note: 'Says it depends.' }
   : { status: 'ok', note: '', slots: ev.days.map(day => ({ day, start: ev.open[0], end: ev.open[1] })) });
+// And for the columns: the AI knows one German word.
+readAvailability.json = async q => ({ columns: JSON.parse(q.user).filter(c => c.name === 'Einsatzwunsch').map(c => ({ index: c.index, field: 'post' })) });
 const server = createApp(openDb(':memory:'), { readAvailability });
 const listen = p => new Promise(r => server.listen(p, '127.0.0.1', r));
 

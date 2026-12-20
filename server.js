@@ -8,8 +8,9 @@ import { openDb } from './db.js';
 import { FILL_MODES, plan, allOptions, pairKey } from './shared/planner.js';
 import { HOUR, EARLY, MIN, SOON, ON_TO_NEXT, URGENT_REASONS, INCIDENT_KINDS, kindOfIncident, checkAssign, candidates, findClash, replaceReasons, phase, covers, isPresent, dueAt, urgentShifts, deskCheck } from './shared/rules.js';
 import { progress, ranking, verified, SHOWCASE, STARS } from './shared/rewards.js';
-import { plain } from './shared/csv.js';
-import { MODEL, GEMINI_MODEL, OPENROUTER_MODEL, askClaude, askGemini, askOpenRouter, fingerprint, keyOf, parseAll, windowFor, withContext, inEvent, zoneOf } from './availability.js';
+import { plain, looksLikePerson } from './shared/csv.js';
+import { cleanRows, phoneKey, sameName } from './shared/clean.js';
+import { MODEL, GEMINI_MODEL, OPENROUTER_MODEL, askClaude, askGemini, askOpenRouter, claudeJson, geminiJson, openRouterJson, columnsQuestion, columnsFrom, needsAi, fingerprint, keyOf, parseAll, windowFor, withContext, inEvent, zoneOf } from './availability.js';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
 const SESSION_MS = 14 * 24 * HOUR;
@@ -81,28 +82,30 @@ function readerFromKeys() {
   const { GEMINI_API_KEY: gemini, GEMINI_MODEL: geminiModel, OPENROUTER_API_KEY: orKey, OPENROUTER_MODEL: orModel } = process.env;
   if (gemini) {
     const model = geminiModel || GEMINI_MODEL;
-    return Object.assign((text, ev) => askGemini(text, ev, { key: gemini, model }), { model });
+    return Object.assign((text, ev) => askGemini(text, ev, { key: gemini, model }), { model, json: q => geminiJson(q, { key: gemini, model }) });
   }
   if (!process.env.ANTHROPIC_API_KEY && orKey) {
     const model = orModel || OPENROUTER_MODEL;
-    return Object.assign((text, ev) => askOpenRouter(text, ev, { key: orKey, model }), { model });
+    return Object.assign((text, ev) => askOpenRouter(text, ev, { key: orKey, model }), { model, json: q => openRouterJson(q, { key: orKey, model }) });
   }
   if (!process.env.ANTHROPIC_API_KEY) return null;
   let client = null;
-  return Object.assign(async (text, ev) => {
+  const use = async ask => {
     const { default: Anthropic } = await import('@anthropic-ai/sdk');
     client ||= new Anthropic({ timeout: 25_000, maxRetries: 1 });
-    try { return await askClaude(client, text, ev); } catch (e) {
+    try { return await ask(client); } catch (e) {
       // Errors that would repeat for every text stop the whole batch.
       if ([Anthropic.AuthenticationError, Anthropic.PermissionDeniedError, Anthropic.NotFoundError, Anthropic.BadRequestError].some(E => e instanceof E)) e.fatal = true;
       throw e;
     }
-  }, { model: MODEL });
+  };
+  return Object.assign((text, ev) => use(c => askClaude(c, text, ev)), { model: MODEL, json: q => use(c => claudeJson(c, q)) });
 }
 
 /**
  * `publicUrl` is the address phones can reach, used in QR codes and links when the app is open on localhost.
- * `readAvailability(text, eventWindow)` reads one availability text; tests pass a stand-in, null turns reading off.
+ * `readAvailability(text, eventWindow)` reads one availability text the rules could not, and its `json(question)` answers
+ * other questions, such as which column is which. Tests pass a stand-in; with null only the rules read.
  */
 export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_PROXY === '1', readAvailability = readerFromKeys() } = {}) {
   // Behind a host's proxy every visitor has the proxy's address, so the sign-in limits need the forwarded one.
@@ -485,18 +488,29 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     const missing = texts.filter(t => keyOf(t) && !known[keyOf(t)]);
     let failed = 0;
     if (missing.length) {
-      if (!readAvailability) return { reader: false, why: 'No API key (GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENROUTER_API_KEY) is set on the server, so availability stays in their own words.', results: [] };
-      limit(`read:${c.user.id}`, 600, HOUR);
+      // Rules first (shared/when.js): free, at once, and without a key. The AI gets only what they are not sure about.
+      if (readAvailability && missing.some(t => needsAi(t, ev))) limit(`read:${c.user.id}`, 600, HOUR);
       const fresh = {};
       try {
-        await parseAll(missing, ev, { ask: t => readAvailability(t, ev), cache: fresh, concurrency: READ_BATCH, onResult: (_, r) => { if (r.failed) failed++; } });
+        await parseAll(missing, ev, { rules: true, ask: readAvailability && (t => readAvailability(t, ev)), cache: fresh, concurrency: READ_BATCH, onResult: (_, r) => { if (r.failed) failed++; } });
       } catch (e) { throw new Fail(502, `${readAvailability.model || MODEL} could not be used: ${e.message}. Check the API key on the server.`); }
       if (Object.keys(fresh).length) {
         await save(() => { for (const [k, r] of Object.entries(fresh)) db.run('INSERT OR REPLACE INTO availability_cache (fp, key, result, at) VALUES (?,?,?,?)', fp, k, JSON.stringify(r), Date.now()); });
       }
       Object.assign(known, fresh);
     }
-    return { reader: true, reading: fp, failed, results: texts.map(t => (known[keyOf(t)] ? { text: t, ...inEvent(known[keyOf(t)], st.event, tz) } : { text: t, status: '' })) };
+    const left = !readAvailability && texts.some(t => keyOf(t) && !known[keyOf(t)]);
+    return { reader: !!readAvailability, reading: fp, failed, ...(left && { why: 'Some answers need the AI, and no API key (GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENROUTER_API_KEY) is set on the server, so they stay in their own words.' }), results: texts.map(t => (known[keyOf(t)] ? { text: t, ...inEvent(known[keyOf(t)], st.event, tz) } : { text: t, status: '' })) };
+  }, false, true);
+
+  // Which column is which, for the ones the rules in shared/csv.js do not recognise. Only the column names are sent.
+  route('POST', '/api/events/:id/columns', async c => {
+    stateOf(c.p.id);
+    const { headers } = c.body;
+    need(Array.isArray(headers) && headers.length && headers.length <= 60 && headers.every(h => typeof h === 'string'), 'Send up to 60 column names');
+    if (!readAvailability?.json || looksLikePerson(headers)) return { fields: headers.map(() => '') };
+    limit(`read:${c.user.id}`, 600, HOUR);
+    try { return { fields: columnsFrom(await readAvailability.json(columnsQuestion(headers)), headers) }; } catch (e) { throw new Fail(502, `${readAvailability.model || MODEL} could not be used: ${e.message}`); }
   }, false, true);
 
   // What the organizers tell the AI about their list. A change makes it read the answers again.
@@ -515,16 +529,21 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     need(Array.isArray(rows) && rows.length, 'The file has no rows to import');
     need(rows.length <= 2000, 'Import at most 2000 rows at a time');
     const key = x => String(x?.email ?? '').trim().toLowerCase();
-    const last = new Map(rows.map(x => [key(x), x])), known = new Set(st.people.map(p => p.email));
+    // The same person twice becomes one row; `fixes` holds what the organizer decided about the doubtful ones.
+    const { emails, same } = c.body.fixes || {};
+    const clean = cleanRows(rows, { emails: emails && typeof emails === 'object' ? emails : {}, same: Array.isArray(same) ? same : [] });
+    const last = new Map(clean.rows.map(x => [key(x), x])), known = new Set(st.people.map(p => p.email));
+    const byPhone = Map.groupBy(st.people.filter(p => phoneKey(p.phone)), p => phoneKey(p.phone));
     const good = [], skipped = [], posts = new Set();
-    for (const x of rows) {
+    for (const x of clean.rows) {
       try {
-        need(x && typeof x === 'object', 'This row cannot be read');
         const post = x.post ? st.posts.find(p => plain(p.name) === plain(x.post)) : null;
         const extra = x.post && !post ? `Asked for: ${x.post}` : '';
         const v = personBody({ name: x.name, email: x.email, phone: x.phone, preferredPostId: post?.id, notes: [extra, x.notes].filter(Boolean).join('\n') }, st);
         const availText = str(x.availability, 'Availability', { optional: true, max: TEXT_MAX });
         need(!known.has(v[1]), 'Already registered for this event');
+        const twin = byPhone.get(phoneKey(v[2]))?.find(p => sameName(p.name, v[0]));
+        need(!twin, `Already registered for this event with the same phone number, as ${twin?.email}`);
         need(last.get(v[1]) === x, `Same email as row ${Number(last.get(v[1]).line)}, which is used instead`);
         if (extra) posts.add(String(x.post));
         good.push({ v: [...v, availText], got: availText ? read(availText) : null });
@@ -535,7 +554,7 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     }
     const times = { ok: 0, assumed: 0, needs_review: 0, unread: 0 };
     for (const { v, got } of good) if (v[7]) times[got ? got.status : 'unread']++;
-    const out = { added: good.length, skipped, unknownPosts: [...posts].slice(0, 20), times };
+    const out = { added: good.length, skipped, merged: clean.merged, check: clean.check.slice(0, 300), noPhone: good.filter(({ v }) => !v[2]).length, unknownPosts: [...posts].slice(0, 20), times };
     if (dryRun !== false) return out;
     need(good.length, 'There is nobody new to import', 409);
     const batch = token(6);
@@ -547,7 +566,7 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, st.event.id, v[0], v[1], v[2], v[3], from, to, v[6], v[7],
       slots.length ? JSON.stringify(slots.map(x => [x.start, x.end])) : '', got?.status || '', got?.note || '', batch, status, token(), Date.now());
     }
-    db.log(st.event.id, c.user.name, 'volunteer', `imported ${good.length} volunteer(s) from a file as ${status === 'approved' ? 'approved' : 'to review'}, ${skipped.length} row(s) skipped`);
+    db.log(st.event.id, c.user.name, 'volunteer', `imported ${good.length} volunteer(s) from a file as ${status === 'approved' ? 'approved' : 'to review'}, ${skipped.length} row(s) skipped${clean.merged.length ? `, ${clean.merged.length} duplicate row(s) merged` : ''}`);
     return { ...out, batch, changed: st.event.id };
   });
   // Undo an import: everyone it added goes, except people who already have shifts or confirmed their details.

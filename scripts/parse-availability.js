@@ -4,6 +4,7 @@
 //   <file>.review.csv   the texts a coordinator should look at, with how many rows use each
 // Answers are cached per text in <file>.availability-cache.json, so a second run costs nothing and gives the
 // same result. Only the availability column, its name and --notes are sent, with phone numbers and emails removed.
+// The rules in shared/when.js read what they can; only the rest is sent.
 // Uses Gemini 3.5 Flash Lite when GEMINI_API_KEY is set, else Claude Opus 5.5.
 //
 //   node scripts/parse-availability.js signups.csv --days 2027-05-15..2027-05-16 [--hours 8-22]
@@ -11,7 +12,7 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { decode, parseCsv, guessFields } from '../shared/csv.js';
-import { eventWindow, fingerprint, keyOf, parseAll, askClaude, askGemini, formatSlots, span, toCsv, separatorOf, scrub, MODEL, GEMINI_MODEL } from '../availability.js';
+import { eventWindow, fingerprint, keyOf, parseAll, askClaude, askGemini, needsAi, formatSlots, span, toCsv, separatorOf, scrub, MODEL, GEMINI_MODEL } from '../availability.js';
 
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,
@@ -45,8 +46,9 @@ const missing = [...distinct.keys()].filter(k => !cache[k]);
 
 if (opt['dry-run']) {
   // Shows exactly what would be sent, so anyone can check that no personal data goes out.
-  console.log(`${distinct.size - missing.length} already in the cache. These ${missing.length} would be sent to ${model}:`);
-  for (const k of missing) console.log(`  ${JSON.stringify(scrub(distinct.get(k)))}`);
+  const ask = missing.filter(k => needsAi(distinct.get(k), ev));
+  console.log(`${distinct.size - missing.length} already in the cache, ${missing.length - ask.length} read by rules. These ${ask.length} would be sent to ${model}:`);
+  for (const k of ask) console.log(`  ${JSON.stringify(scrub(distinct.get(k)))}`);
   process.exit(0);
 }
 
@@ -57,7 +59,7 @@ if (missing.length) {
   let n = 0;
   try {
     await parseAll(missing.map(k => distinct.get(k)), ev, {
-      cache,
+      cache, rules: true,
       ask: async text => {
         if (gemini) return askGemini(text, ev, { key: gemini, model });
         try { return await askClaude(client, text, ev); } catch (e) {

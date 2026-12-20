@@ -20,7 +20,9 @@ const answers = {
 };
 const asked = [];
 let seen;
+let columns = null, columnsAsked = null;
 const readAvailability = async (text, window) => { asked.push(text); seen = window.about; return answers[keyOf(text)]; };
+readAvailability.json = async q => { columnsAsked = q; return columns; };
 
 let base, server, db, cookie = '', ev, satShift;
 async function call(method, path, body, anon = false) {
@@ -170,19 +172,65 @@ test('notes for the AI and the question are used, and the import keeps the readi
   assert.equal((await send({})).times.unread, 1);
 });
 
+test('rules read first: the AI is not asked about what they are sure of, but is when the question is turned around', async () => {
+  const read = (text, question) => call('POST', `/api/events/${ev}/availability`, { texts: [text], question, tz: 'UTC' });
+  let n = asked.length;
+  const r = (await read('duminică după 18', 'Când poți veni?')).results[0];
+  assert.deepEqual([r.status, r.slots], ['ok', [{ start: at(SUN, 18), end: at(SUN, 22) }]]);
+  assert.equal(asked.length, n);
+  answers['duminică'] = { status: 'ok', note: '', slots: [{ day: SAT, start: 8, end: 22 }] };
+  assert.equal((await read('duminică', 'Când NU poți veni?')).results[0].slots[0].start, at(SAT, 8));
+  assert.equal(asked.length, n + 1);
+});
+
+test('columns: the AI gets the names of the columns, never a person, and odd answers are dropped', async () => {
+  const ask = headers => call('POST', `/api/events/${ev}/columns`, { headers });
+  columns = { columns: [{ index: 0, field: 'name' }, { index: 1, field: 'name' }, { index: 2, field: 'password' }, { index: 9, field: 'email' }, { index: 3, field: 'email' }] };
+  assert.deepEqual((await ask(['Wer?', 'B', 'C', 'Kontakt'])).fields, ['name', '', '', 'email']);
+  assert.ok(columnsAsked.user.includes('Kontakt'));
+  columnsAsked = null;
+  assert.deepEqual((await ask(['Ana Pop', 'ana@example.test'])).fields, ['', '']);
+  assert.equal(columnsAsked, null, 'a first row with a person is not sent');
+  assert.equal((await ask([])).code, 400);
+  assert.equal((await call('POST', `/api/events/${ev}/columns`, { headers: ['x'] }, true)).code, 401);
+});
+
+test('duplicates are merged, also with people already in the event, and suggestions wait for the organizer', async () => {
+  const list = [
+    { line: 2, name: 'Vera Munteanu', email: 'vera@example.test', phone: '069 111 222', availability: 'duminică' },
+    { line: 3, name: 'Munteanu Vera', email: 'vera.m@example.test', phone: '+373 69 111 222' },
+    { line: 4, name: 'Radu Munteanu', email: 'radu@example.test', phone: '069111222' },
+    { line: 5, name: 'Oleg Lungu', email: 'oleg@gmail' }, { line: 6, name: 'Ana Pop', email: 'ana.new@example.test', phone: '069000001' }];
+  const send = (fixes, dryRun = true) => call('POST', `/api/events/${ev}/import`, { rows: list, status: 'pending', dryRun, tz: 'UTC', fixes });
+  const a = await send();
+  assert.deepEqual([a.added, a.merged.map(m => m.line), a.skipped.map(s => s.line), a.check.map(c => c.kind)], [2, [2], [5, 6], ['email', 'same']]);
+  assert.match(a.skipped[1].reason, /same phone number, as ana@example\.test/);
+  const b = await send({ emails: { 5: 'oleg@gmail.com' }, same: [a.check[1].pair] });
+  assert.deepEqual([b.added, b.noPhone, b.check.every(c => c.done)], [2, 1, true]);
+  for (const odd of ['x', { emails: 'x', same: 'x' }, { emails: { 5: { a: 1 } }, same: [1] }]) assert.equal((await send(odd)).added, 2);
+  assert.equal((await send({ emails: { 5: 'oleg@gmail.com' } }, false)).added, 3);
+  const vera = await byEmail('vera.m@example.test');
+  assert.match(vera.notes, /Other email: vera@example\.test/);
+  assert.equal(vera.availText, 'duminică');
+});
+
 test('a long answer is read and imported; only a far too long one is refused', async () => {
   answers['x'.repeat(900)] = answers.depinde;
   assert.equal((await call('POST', `/api/events/${ev}/availability`, { texts: ['x'.repeat(900)], tz: 'UTC' })).code, 200);
   assert.equal((await call('POST', `/api/events/${ev}/availability`, { texts: ['x'.repeat(1001)], tz: 'UTC' })).code, 400);
 });
 
-test('without an API key nothing is read and the import works as before', async () => {
+test('without an API key the rules still read what they can, and the rest stays in their own words', async () => {
   const plain = createApp(db, { readAvailability: null });
   await new Promise(r => plain.listen(0, '127.0.0.1', r));
   try {
-    const r = await fetch(`http://127.0.0.1:${plain.address().port}/api/events/${ev}/availability`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify({ texts: ['oricând'], tz: 'UTC' }) });
+    const r = await fetch(`http://127.0.0.1:${plain.address().port}/api/events/${ev}/availability`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify({ texts: ['oricând', 'luni sau marți', 'duminică 2-6'], tz: 'UTC' }) });
     const d = await r.json();
     assert.equal(d.reader, false);
-    assert.match(d.why, /No API key/);
+    assert.match(d.why, /no API key/);
+    assert.deepEqual(d.results.map(r => r.status), ['ok', '', 'assumed']);
+    assert.ok(d.reading);
+    const c = await fetch(`http://127.0.0.1:${plain.address().port}/api/events/${ev}/columns`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify({ headers: ['Wer?'] }) });
+    assert.deepEqual((await c.json()).fields, ['']);
   } finally { plain.closeAllConnections(); plain.close(); }
 });

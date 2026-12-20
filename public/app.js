@@ -1,7 +1,7 @@
 import { $, html, api, clock, day, span, when, duration, toInput, fromInput, withTimes, toast, openDialog, ask, onSubmit, drawQr, copy, mark, face, gateArt, wireCrowd, cheer, passwordField, wirePassword, address, setBase } from './lib.js';
 import { HOUR, MIN, EARLY, labelOf, shiftStatus, postStatus, byUrgency, buildAlerts, kindOfIncident, checkAssign, candidates, covers, phase, isPresent, isLate, isMissed, isUrgent, dueAt, assignedHours, unclear, toRate, replaceReasons } from '/shared/rules.js';
 import { verified } from '/shared/rewards.js';
-import { decode, parseCsv, guessFields, toPeople, FIELDS } from '/shared/csv.js';
+import { decode, parseCsv, guessFields, toPeople, complete, looksLikePerson, FIELDS } from '/shared/csv.js';
 import { applyPage, herePage, passPage, remember } from './volunteer.js';
 import { icon } from './icons.js';
 import { scene, settle, thing } from './art.js';
@@ -492,7 +492,8 @@ const timesLine = t => [t.ok && `${t.ok} read`, t.assumed && `${t.assumed} read 
 
 function importDialog() {
   const eventId = S.ev.event.id;
-  let file = null, fields = [], status = 'pending', check = null, asked = null, why = '', failed = 0, reading = '', notes = S.ev.event.aiNotes, saved = notes, open = !!notes;
+  let file = null, fields = [], status = 'pending', check = null, asked = null, why = '', failed = 0, reading = '', notes = S.ev.event.aiNotes, saved = notes, open = !!notes, byAi = 0;
+  let fixes = { emails: {}, same: [] }; // what the organizer decided about doubtful rows
   const reads = new Map(); // availability text → what was read from it
   const question = () => file.headers[fields.indexOf('availability')] || '';
   const forget = () => { reads.clear(); why = ''; reading = ''; };
@@ -504,21 +505,46 @@ function importDialog() {
     <p class="error" role="alert"></p><div data-step></div>`);
   const step = $('[data-step]', d), err = $('.error', d);
   const people = () => toPeople(file.headers, file.rows, fields);
-  const send = dryRun => api('POST', `/events/${eventId}/import`, { rows: people(), status, dryRun, tz: TZ, reading, question: question() });
+  const send = dryRun => api('POST', `/events/${eventId}/import`, { rows: people(), status, dryRun, tz: TZ, reading, question: question(), fixes });
+  /** Asks the AI about the columns the rules did not recognise, from their names alone. It only fills gaps. */
+  async function askColumns() {
+    const { headers } = file;
+    byAi = 0;
+    if (looksLikePerson(headers) || (complete(fields) && ['phone', 'post', 'availability'].every(f => fields.includes(f))) || !headers.some((h, i) => h && !fields[i])) return;
+    const mine = file;
+    step.innerHTML = html`<p class="calm">${icon('clock', 18)} Working out the columns…</p>`;
+    const r = await Promise.race([api('POST', `/events/${eventId}/columns`, { headers }), new Promise(ok => setTimeout(ok, 12_000))]).catch(() => null);
+    if (file !== mine || !r) return;
+    r.fields.forEach((f, i) => {
+      const half = ['first', 'last'].includes(f) ? fields.includes('name') : f === 'name' && (fields.includes('first') || fields.includes('last'));
+      if (f && !fields[i] && !half && (f === 'notes' || !fields.includes(f))) { fields[i] = f; byAi++; }
+    });
+  }
+  /** What looks wrong, with a button to accept the suggestion. Nothing doubtful changes by itself. */
+  function toCheck(r) {
+    const item = (c, title, text, act, undo) => html`<li><div class="who"><b>${title}</b><span class="hint">${text}</span></div>${act ? html`<div class="row"><button data-fix="${c.kind}" data-line="${c.line}" data-to="${c.fix || c.pair}">${c.done ? undo : act}</button></div>` : ''}</li>`;
+    const list = r.check.map(c => (c.kind === 'email' ? item(c, `Row ${c.line}, ${c.name || 'no name'}`, c.done ? `Uses ${c.fix}` : `${c.was} ${c.broken ? 'is not a full address' : 'may have a typing mistake'}`, `Use ${c.fix}`, 'Undo')
+      : c.kind === 'same' ? item(c, `${c.other.name || 'No name'} and ${c.name || 'no name'}`, c.done ? `Rows ${c.other.line} and ${c.line} are added as one person` : `Rows ${c.other.line} and ${c.line} have the same phone number`, 'Same person', 'Undo')
+        : item(c, `${c.other.name || 'No name'} and ${c.name || 'no name'}`, `Rows ${c.other.line} and ${c.line} have the same email. Only ${c.name || 'the last one'} is added.`)));
+    const mails = r.check.filter(c => c.kind === 'email' && !c.done).length, left = r.check.filter(c => !c.done).length;
+    return list.length ? html`<details class="to-check" open><summary>Please check${left ? ` (${left})` : ''}</summary><ul class="roster">${list}</ul>${mails > 1 ? html`<button data-all>Use all ${mails} suggested emails</button>` : ''}</details>` : '';
+  }
   /** Sends the distinct availability texts not read yet, a few at a time. Names and contact details are not sent. */
   async function readAll(me, box) {
     const texts = [...new Set(people().map(x => x.availability.trim()).filter(Boolean))].filter(t => t.length <= 1000 && !reads.has(t));
-    failed = 0;
+    failed = 0; let none = '';
     for (let i = 0; i < texts.length && !why; i += 6) {
       if (me !== asked) return;
       box.innerHTML = html`<p class="calm">${icon('clock', 18)} Reading when people can help: ${i} of ${texts.length} different answers…</p>`;
       try {
         const r = await api('POST', `/events/${eventId}/availability`, { texts: texts.slice(i, i + 6), tz: TZ, question: question() });
         if (me !== asked) return;
-        if (!r.reader) { why = r.why; const box = $('.ai-notes', step); if (box) box.hidden = true; } else { reading = r.reading; failed += r.failed; }
+        reading = r.reading || ''; failed += r.failed || 0;
+        if (!r.reader) { none = r.why || none; const box = $('.ai-notes', step); if (box) box.hidden = true; }
         for (const x of r.results) if (x.status) reads.set(x.text, x);
       } catch (e) { why = e.message; }
     }
+    why ||= none;
   }
   /** What was understood, one line per different answer, the ones to look at first. */
   function understood() {
@@ -534,7 +560,7 @@ function importDialog() {
   const preview = async () => {
     const me = asked = {}, box = $('[data-check]', step), go = $('[data-go]', step);
     go.disabled = true; check = null; err.textContent = '';
-    if (!fields.includes('name') || !fields.includes('email')) { box.innerHTML = html`<p class="warn">Choose which columns hold the name and the email.</p>`; return; }
+    if (!complete(fields)) { box.innerHTML = html`<p class="warn">${looksLikePerson(file.headers) ? 'The first row looks like a person, not like column names. Add a row with column names at the top of the file.' : 'Choose which columns hold the name and the email.'}</p>`; return; }
     try {
       if (fields.includes('availability')) await readAll(me, box);
       if (me !== asked) return;
@@ -542,7 +568,9 @@ function importDialog() {
       if (me !== asked) return;
       check = r;
       const t = r.times, any = t.ok + t.assumed + t.needs_review + t.unread;
-      box.innerHTML = html`<p><b>${plural(r.added, 'volunteer')} will be added.</b> ${r.skipped.length ? `${plural(r.skipped.length, 'row')} will be skipped.` : 'No rows will be skipped.'}</p>
+      box.innerHTML = html`<p><b>${plural(r.added, 'volunteer')} will be added.</b> ${r.skipped.length ? `${plural(r.skipped.length, 'row')} will be skipped.` : 'No rows will be skipped.'}${r.merged.length ? ` ${plural(r.merged.length, 'duplicate row')} merged.` : ''}</p>
+        ${toCheck(r)}
+        ${r.noPhone && fields.includes('phone') ? html`<p class="hint">${plural(r.noPhone, 'person has', 'people have')} no phone number.</p>` : ''}
         ${r.unknownPosts.length ? html`<p class="hint">These posts do not exist in this event, so they are kept in the notes: ${r.unknownPosts.join(', ')}.</p>` : ''}
         ${any ? html`<p>When they can help: ${timesLine(t)}.</p>${reads.size ? understood() : ''}` : ''}
         ${why ? html`<p class="hint">${why} You will be asked to check their availability when you schedule them, until you set exact times.</p>` : ''}
@@ -553,7 +581,7 @@ function importDialog() {
     } catch (e) { if (me === asked) err.textContent = e.message; }
   };
   const draw = () => {
-    step.innerHTML = html`<h3>Columns</h3><ul class="roster map">${file.headers.map((h, i) => html`<li><label for="col${i}">${h || `Column ${i + 1}`}</label>
+    step.innerHTML = html`<h3>Columns</h3>${byAi ? html`<p class="hint">The AI matched ${plural(byAi, 'column')} from the name. Please check them.</p>` : ''}<ul class="roster map">${file.headers.map((h, i) => html`<li><label for="col${i}">${h || `Column ${i + 1}`}</label>
       <select id="col${i}" data-col="${i}"><option value="">Do not import</option>${Object.entries(FIELDS).map(([k, l]) => html`<option value="${k}" ${fields[i] === k ? 'selected' : ''}>${l}</option>`)}</select></li>`)}</ul>
       <label>Add them as<select data-status><option value="pending" ${status === 'pending' ? 'selected' : ''}>To review</option><option value="approved" ${status === 'approved' ? 'selected' : ''}>Approved, ready to schedule</option></select></label>
       ${fields.includes('availability') ? html`<details class="ai-notes" ${open ? 'open' : ''}><summary>Help the AI understand this list</summary>
@@ -576,8 +604,11 @@ function importDialog() {
         const [head, ...rows] = parseCsv(decode(await f.arrayBuffer()));
         if (!head || !rows.length) throw new Error('This file has no rows below the column names.');
         file = { headers: head.cells, rows };
-        fields = guessFields(head.cells);
+        fields = guessFields(head.cells, rows);
+        fixes = { emails: {}, same: [] };
         forget();
+        await askColumns();
+        if (file?.rows !== rows) return; // another file was chosen meanwhile
         draw();
       } catch (x) { err.textContent = x.message; }
     } else if (t.dataset.col) {
@@ -599,6 +630,14 @@ function importDialog() {
       try { await api('POST', `/events/${eventId}/ai-notes`, { notes }); saved = notes = notes.trim(); forget(); await preview(); } catch (x) { err.textContent = x.message; }
       again.disabled = false;
       return;
+    }
+    const fix = e.target.closest('[data-fix]'), all = e.target.closest('[data-all]');
+    if (fix || all) {
+      if (all) for (const c of check?.check || []) { if (c.kind === 'email') fixes.emails[c.line] = c.fix; }
+      else if (fix.dataset.fix === 'same') { const p = fix.dataset.to; fixes.same = fixes.same.includes(p) ? fixes.same.filter(x => x !== p) : [...fixes.same, p]; }
+      else if (fixes.emails[fix.dataset.line]) delete fixes.emails[fix.dataset.line];
+      else fixes.emails[fix.dataset.line] = fix.dataset.to;
+      return preview();
     }
     if (!e.target.matches('[data-go]') || !check) return;
     e.target.disabled = true;
