@@ -6,7 +6,7 @@
 // Its examples are the corpus in test/when.test.js. A new way of writing belongs there first.
 
 /** Part of the cache key of what was read: raise it when a rule changes. */
-export const RULES = 'rules-1';
+export const RULES = 'rules-2';
 /** What words like "morning" mean, in hours. Change them here and the rules, the AI's prompt and the cache follow. */
 export const PARTS_OF_DAY = { morning: [8, 12], afternoon: [12, 17], evening: [17, 22] };
 
@@ -21,7 +21,7 @@ const DAYS = [
   ['Wednesday', 'wednesday|wednesdays|wed|miercuri|miercurea|среда|среду|среды|ср'],
   ['Thursday', 'thursday|thursdays|thu|thur|thurs|joi|joia|четверг|четверга|чт'],
   ['Friday', 'friday|fridays|fri|vineri|vinerea|пятница|пятницу|пятницы|пт'],
-  ['Saturday', 'saturday|saturdays|sat|sambata|simbata|sambete|sam|суббота|субботу|субботы|сб'],
+  ['Saturday', 'saturday|saturdays|sat|sambata|simbata|sambete|samb|simb|sam|суббота|субботу|субботы|сб'],
 ];
 const MONTHS = ['january|jan|ianuarie|ian|января', 'february|feb|februarie|февраля', 'march|mar|martie|марта', 'april|apr|aprilie|апреля', 'may|mai|мая', 'june|jun|iunie|июня',
   'july|jul|iulie|июля', 'august|aug|августа', 'september|sept|sep|septembrie|сентября', 'october|oct|octombrie|октября', 'november|nov|noiembrie|noi|ноября', 'december|dec|decembrie|декабря'];

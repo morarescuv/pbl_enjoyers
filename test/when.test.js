@@ -8,7 +8,7 @@ const short = r => r && `${r.status}${r.sure ? '' : '?'} ${r.slots.map(s => `${s
 const corpus = {
   'ok Sa8-22 Su8-22': ['oricând', 'Toată ziua', 'anytime', 'any day', 'weekend', 'tot weekendul', 'весь день', 'в любое время', 'both days, all day', 'sâmbătă și duminică', 'sat & sun', 'sâmbătă-duminică', 'de sâmbătă până duminică', 'сб, вс', 'не могу в пятницу', 'nu pot vineri', 'I am available all day'],
   'ok Sa8-22': ['sâmbătă', 'Sambata toata ziua', 'Saturday', 'only on Saturday', 'в субботу', 'nu pot duminică', 'not on Sunday', "I can't come on Sunday", 'oricând în afară de duminică', 'any time except Sunday', 'кроме воскресенья', '15 mai', 'May 15th', '15.05', '15.05.2027', '2027-05-15', '15 мая', 'sâmbătă 15 mai', 'all day Saturday, not Sunday', 'nu pot duminică, dar pot sâmbătă'],
-  'ok Sa12-16': ['sâmbătă 12-16', 'Sambata 12:00 - 16:00', 'sâmbătă, 12.00-16.00', 'sâmbătă între orele 12 și 16', 'Saturday from 12 to 16', 'Saturday between 12 and 16', 'Saturday noon to 4pm', 'sat 12pm-4pm', '12-16 sâmbătă', 'суббота с 12 до 16', 'sâmbătă de la 12 până la 16', 'Sâmbătă: 12–16', 'sâmbătă - 12-16', 'sâmbătă 12h-16h'],
+  'ok Sa12-16': ['sâmbătă 12-16', 'Sambata 12:00 - 16:00', 'sâmb. 12-16', 'sâmbătă, 12.00-16.00', 'sâmbătă între orele 12 și 16', 'Saturday from 12 to 16', 'Saturday between 12 and 16', 'Saturday noon to 4pm', 'sat 12pm-4pm', '12-16 sâmbătă', 'суббота с 12 до 16', 'sâmbătă de la 12 până la 16', 'Sâmbătă: 12–16', 'sâmbătă - 12-16', 'sâmbătă 12h-16h'],
   'ok Sa8-12 Su8-12': ['dimineața', 'mornings', 'утром', 'sambata 8-12, duminica 8-12', 'sâmbătă și duminică dimineața'],
   'assumed Sa8-12 Su8-12': ['dimineata 8-12'],
   'ok Sa10-13 Sa15.5-18 Su17-22': ['sambata 10-13 si 15:30-18 , duminica seara'],

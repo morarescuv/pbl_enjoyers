@@ -532,7 +532,7 @@ function importDialog() {
   /** Sends the distinct availability texts not read yet, a few at a time. Names and contact details are not sent. */
   async function readAll(me, box) {
     const texts = [...new Set(people().map(x => x.availability.trim()).filter(Boolean))].filter(t => t.length <= 1000 && !reads.has(t));
-    failed = 0; let none = '';
+    failed = 0;
     for (let i = 0; i < texts.length && !why; i += 6) {
       if (me !== asked) return;
       box.innerHTML = html`<p class="calm">${icon('clock', 18)} Reading when people can help: ${i} of ${texts.length} different answers…</p>`;
@@ -540,11 +540,10 @@ function importDialog() {
         const r = await api('POST', `/events/${eventId}/availability`, { texts: texts.slice(i, i + 6), tz: TZ, question: question() });
         if (me !== asked) return;
         reading = r.reading || ''; failed += r.failed || 0;
-        if (!r.reader) { none = r.why || none; const box = $('.ai-notes', step); if (box) box.hidden = true; }
+        if (!r.reader) { const box = $('.ai-notes', step); if (box) box.hidden = true; } // no key: only the rules read
         for (const x of r.results) if (x.status) reads.set(x.text, x);
       } catch (e) { why = e.message; }
     }
-    why ||= none;
   }
   /** What was understood, one line per different answer, the ones to look at first. */
   function understood() {
@@ -555,7 +554,7 @@ function importDialog() {
     return html`<details ${list.some(([t]) => reads.get(t)?.status === 'needs_review') ? 'open' : ''}><summary>See what was understood</summary><ul class="roster">${list.map(([t, n]) => {
       const r = reads.get(t);
       return html`<li><div class="who col"><b>“${t}”${n > 1 ? html` <span class="hint">${n} people</span>` : ''}</b><span class="hint">${r ? html`${badge(...READ[r.status])} ${r.slots.length && r.status !== 'needs_review' ? slotText(r.slots) : r.note}${r.slots.length && r.note && r.status !== 'needs_review' ? ` (${r.note})` : ''}` : 'Kept in their own words'}</span></div></li>`;
-    })}</ul><p class="hint">Times that need a look are not used: the app keeps their words and asks you before scheduling them. Everyone can correct their times from their personal link.</p></details>`;
+    })}</ul></details>`;
   }
   const preview = async () => {
     const me = asked = {}, box = $('[data-check]', step), go = $('[data-go]', step);
@@ -574,7 +573,7 @@ function importDialog() {
         ${r.noPhone && fields.includes('phone') ? html`<p class="hint">${plural(r.noPhone, 'person has', 'people have')} no phone number.</p>` : ''}
         ${r.unknownPosts.length ? html`<p class="hint">These posts do not exist in this event, so they are kept in the notes: ${r.unknownPosts.join(', ')}.</p>` : ''}
         ${any ? html`<p>When they can help: ${timesLine(t)}.</p>${reads.size ? understood() : ''}` : ''}
-        ${why && t.unread ? html`<p class="hint">${why} You will be asked to check their availability when you schedule them, until you set exact times.</p>` : ''}
+        ${why && t.unread ? html`<p class="hint">${why}</p>` : ''}
         ${failed && !why ? html`<p class="hint">${plural(failed, 'answer')} could not be read right now. Press “Read again” to retry.</p>` : ''}
         ${r.skipped.length ? html`<details><summary>See skipped rows</summary><ul class="roster">${r.skipped.map(s => html`<li><div class="who col"><b>Row ${s.line}, ${s.name || 'no name'}</b><span class="hint">${s.reason}</span></div></li>`)}</ul></details>` : ''}`;
       go.textContent = r.added ? `Import ${plural(r.added, 'volunteer')}` : 'Nobody to import';
