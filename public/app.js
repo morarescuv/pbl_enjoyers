@@ -567,16 +567,17 @@ function importDialog() {
       const r = await send(true);
       if (me !== asked) return;
       check = r;
-      const t = r.times, any = t.ok + t.assumed + t.needs_review + t.unread;
-      box.innerHTML = html`<p><b>${plural(r.added, 'volunteer')} will be added.</b> ${r.skipped.length ? `${plural(r.skipped.length, 'row')} will be skipped.` : 'No rows will be skipped.'}${r.merged.length ? ` ${plural(r.merged.length, 'duplicate row')} merged.` : ''}</p>
+      const t = r.times, any = t.ok + t.assumed + t.needs_review + t.unread, other = r.skipped.length - r.already;
+      const here = r.already ? `${plural(r.already, 'person is', 'people are')} already in this event and stay${r.already === 1 ? 's' : ''} unchanged.` : '', skips = other ? `${plural(other, 'row')} will be skipped.` : here ? '' : 'No rows will be skipped.';
+      box.innerHTML = html`<p><b>${r.added || !here ? `${plural(r.added, 'volunteer')} will be added.` : 'Nobody new in this list.'}</b> ${[here, skips].filter(Boolean).join(' ')}${r.merged.length ? ` ${plural(r.merged.length, 'duplicate row')} merged.` : ''}</p>
         ${toCheck(r)}
         ${r.noPhone && fields.includes('phone') ? html`<p class="hint">${plural(r.noPhone, 'person has', 'people have')} no phone number.</p>` : ''}
         ${r.unknownPosts.length ? html`<p class="hint">These posts do not exist in this event, so they are kept in the notes: ${r.unknownPosts.join(', ')}.</p>` : ''}
         ${any ? html`<p>When they can help: ${timesLine(t)}.</p>${reads.size ? understood() : ''}` : ''}
-        ${why ? html`<p class="hint">${why} You will be asked to check their availability when you schedule them, until you set exact times.</p>` : ''}
+        ${why && t.unread ? html`<p class="hint">${why} You will be asked to check their availability when you schedule them, until you set exact times.</p>` : ''}
         ${failed && !why ? html`<p class="hint">${plural(failed, 'answer')} could not be read right now. Press “Read again” to retry.</p>` : ''}
         ${r.skipped.length ? html`<details><summary>See skipped rows</summary><ul class="roster">${r.skipped.map(s => html`<li><div class="who col"><b>Row ${s.line}, ${s.name || 'no name'}</b><span class="hint">${s.reason}</span></div></li>`)}</ul></details>` : ''}`;
-      go.textContent = `Import ${plural(r.added, 'volunteer')}`;
+      go.textContent = r.added ? `Import ${plural(r.added, 'volunteer')}` : 'Nobody to import';
       ready();
     } catch (e) { if (me === asked) err.textContent = e.message; }
   };

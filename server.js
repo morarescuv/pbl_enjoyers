@@ -535,15 +535,17 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     const last = new Map(clean.rows.map(x => [key(x), x])), known = new Set(st.people.map(p => p.email));
     const byPhone = Map.groupBy(st.people.filter(p => phoneKey(p.phone)), p => phoneKey(p.phone));
     const good = [], skipped = [], posts = new Set();
+    let already = 0; // skipped because they are in this event, such as after importing the same list twice
+    const here = (is, text) => { if (is) { already++; throw new Fail(400, text); } };
     for (const x of clean.rows) {
       try {
         const post = x.post ? st.posts.find(p => plain(p.name) === plain(x.post)) : null;
         const extra = x.post && !post ? `Asked for: ${x.post}` : '';
         const v = personBody({ name: x.name, email: x.email, phone: x.phone, preferredPostId: post?.id, notes: [extra, x.notes].filter(Boolean).join('\n') }, st);
         const availText = str(x.availability, 'Availability', { optional: true, max: TEXT_MAX });
-        need(!known.has(v[1]), 'Already registered for this event');
+        here(known.has(v[1]), 'Already registered for this event');
         const twin = byPhone.get(phoneKey(v[2]))?.find(p => sameName(p.name, v[0]));
-        need(!twin, `Already registered for this event with the same phone number, as ${twin?.email}`);
+        here(twin, `Already registered for this event with the same phone number, as ${twin?.email}`);
         need(last.get(v[1]) === x, `Same email as row ${Number(last.get(v[1]).line)}, which is used instead`);
         if (extra) posts.add(String(x.post));
         good.push({ v: [...v, availText], got: availText ? read(availText) : null });
@@ -554,7 +556,7 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     }
     const times = { ok: 0, assumed: 0, needs_review: 0, unread: 0 };
     for (const { v, got } of good) if (v[7]) times[got ? got.status : 'unread']++;
-    const out = { added: good.length, skipped, merged: clean.merged, check: clean.check.slice(0, 300), noPhone: good.filter(({ v }) => !v[2]).length, unknownPosts: [...posts].slice(0, 20), times };
+    const out = { added: good.length, already, skipped, merged: clean.merged, check: clean.check.slice(0, 300), noPhone: good.filter(({ v }) => !v[2]).length, unknownPosts: [...posts].slice(0, 20), times };
     if (dryRun !== false) return out;
     need(good.length, 'There is nobody new to import', 409);
     const batch = token(6);

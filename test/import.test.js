@@ -204,6 +204,7 @@ test('duplicates are merged, also with people already in the event, and suggesti
   const send = (fixes, dryRun = true) => call('POST', `/api/events/${ev}/import`, { rows: list, status: 'pending', dryRun, tz: 'UTC', fixes });
   const a = await send();
   assert.deepEqual([a.added, a.merged.map(m => m.line), a.skipped.map(s => s.line), a.check.map(c => c.kind)], [2, [2], [5, 6], ['email', 'same']]);
+  assert.equal(a.already, 1, 'the row without a valid email is skipped for another reason');
   assert.match(a.skipped[1].reason, /same phone number, as ana@example\.test/);
   const b = await send({ emails: { 5: 'oleg@gmail.com' }, same: [a.check[1].pair] });
   assert.deepEqual([b.added, b.noPhone, b.check.every(c => c.done)], [2, 1, true]);

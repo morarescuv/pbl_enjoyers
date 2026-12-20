@@ -86,4 +86,12 @@ test('a messy list: columns in Russian, duplicates, a broken email and one phone
   const people = (await ev.state()).people;
   expect(people.map(p => p.email).sort()).toEqual(['anna.popa@example.test', 'ion@example.test', 'oleg@gmail.com', 'vera@gmail.com']);
   expect(people.find(p => p.email === 'anna.popa@example.test')).toMatchObject({ name: 'Анна Попа', availText: 'весь день', availStatus: 'ok' });
+
+  // The same list again: it says that everyone is already here, not only that rows are skipped.
+  await page.goto(`/e/${ev.id}/volunteers`);
+  await page.getByText('Invite').first().click();
+  await page.getByRole('button', { name: 'Import a list' }).click();
+  await page.getByLabel('CSV file').setInputFiles({ name: 'again.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) });
+  await expect(dialog.getByText('Nobody new in this list. 3 people are already in this event and stay unchanged. 1 row will be skipped.')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Nobody to import' })).toBeDisabled();
 });
