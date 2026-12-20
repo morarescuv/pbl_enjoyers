@@ -39,6 +39,37 @@ export function hourOf(text) {
 }
 const at = (day, h) => { const [y, m, d] = day.split('-').map(Number); return new Date(y, m - 1, d, Math.floor(h), Math.round((h % 1) * 60)).getTime(); };
 
+const dayStart = t => new Date(t).setHours(0, 0, 0, 0), addDays = (t, n) => { const d = new Date(t); return d.setDate(d.getDate() + n); };
+/**
+ * New times for the event when the list has days it does not have, or null. A list often says only "Saturday", so a
+ * new event made for today would refuse every row. `move`: nothing is planned yet and no day fits, so the whole event
+ * can go to the next such days. Otherwise it grows by as few days as possible. Dates count only within two months.
+ */
+export function fitEvent(rows, fields, event, canMove) {
+  const days = daysOf(event), first = dayStart(event.start), near = Array.from({ length: 121 }, (_, i) => keyOf(new Date(addDays(first, i - 60)))), week = new Set(), dates = new Set();
+  let fits = false;
+  for (const text of new Set(rows.map(r => r.cells[fields.indexOf('day')] || ''))) {
+    const r = text && readWhen(text, { days: near, open: [0, 24] });
+    if (!r || !r.sure || r.status !== 'ok') continue;
+    const on = [...new Set(r.slots.map(s => s.day))], names = new Set(on.map(d => new Date(`${d}T12:00`).getDay()));
+    if (names.size > 4) continue; // "every day" asks for nothing new
+    if (names.size < on.length) for (const n of names) week.add(n); else for (const d of on) dates.add(d);
+  }
+  const weekdays = list => new Set(list.map(d => new Date(`${d}T12:00`).getDay())), has = list => [...week].every(n => weekdays(list).has(n)) && [...dates].every(d => list.includes(d));
+  if (has(days)) return null;
+  fits = days.some(d => dates.has(d) || week.has(new Date(`${d}T12:00`).getDay()));
+  const at0 = near.indexOf(days[0]), move = canMove && !fits;
+  let best = null;
+  for (let a = move ? at0 : 0; a < near.length; a++) for (let b = a; b < near.length; b++) {
+    if (!move && (a > at0 || b < at0 + days.length - 1)) continue;
+    if (best && b - a >= best.b - best.a + (a > best.a && !move ? 1 : 0)) break; // shorter first, then later when growing, sooner when moving
+    if (has(near.slice(a, b + 1))) { best = { a, b }; break; }
+  }
+  if (!best) return null;
+  const last = dayStart(event.end - 1), end = addDays(last, best.b - (at0 + days.length - 1)) + (event.end - last);
+  return { start: addDays(event.start, best.a - at0), end, move };
+}
+
 /**
  * The rows as shifts: { ready: [{ line, post, start, end, needed }], skipped: [{ line, name, reason }] }.
  * `use` says which number counts as the people needed: 'min' or 'max'. One row with two days gives two shifts.

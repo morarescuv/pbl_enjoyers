@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { openDb } from '../db.js';
 import { createApp } from '../server.js';
 import { parseCsv } from '../shared/csv.js';
-import { guessShiftFields, shiftsComplete, toShifts, hourOf, daysOf } from '../shared/shifts.js';
+import { guessShiftFields, shiftsComplete, toShifts, fitEvent, hourOf, daysOf } from '../shared/shifts.js';
 
 const t = (d, h, m = 0) => new Date(2027, 4, d, h, m).getTime(), event = { start: t(15, 8), end: t(16, 22) }; // Saturday and Sunday
 const read = (csv, use, ev = event) => { const [h, ...rows] = parseCsv(csv); return toShifts(rows, guessShiftFields(h.cells), ev, use); };
@@ -35,6 +35,19 @@ test('what is not clear is skipped with a reason, never guessed', () => {
   assert.match(r.skipped[0].reason, /Vineri is not a day/);
   assert.match(read('Zi,Start,End,Post\nSâmbătă,8,12,A', 'min', { start: t(15, 8), end: t(23, 20) }).skipped[0].reason, /more than once/);
   assert.equal(read('Start,End,Post\n10,12,A', 'min', { start: t(15, 8), end: t(15, 20) }).ready.length, 1, 'one day needs no day column');
+});
+
+test('an event on other days: it moves when nothing is planned, else it grows by as few days as possible', () => {
+  const fit = (csv, ev, canMove = true) => { const [h, ...rows] = parseCsv(csv), f = fitEvent(rows, guessShiftFields(h.cells), ev, canMove); return f && [f.start, f.end, f.move]; };
+  const days = (...list) => `Zi,Start,End,Post\n${list.map(d => `${d},8,12,A`).join('\n')}`, SS = days('Sâmbătă', 'Duminică');
+  assert.equal(fit(SS, event), null, 'nothing to change');
+  assert.deepEqual(fit(SS, { start: t(10, 9), end: t(10, 18) }), [t(15, 9), t(16, 18), true], 'Monday: to the next weekend');
+  assert.deepEqual(fit(SS, { start: t(10, 9), end: t(10, 18) }, false), [t(8, 9), t(10, 18), false], 'two days back is shorter than six ahead');
+  assert.deepEqual(fit(SS, { start: t(16, 9), end: t(16, 18) }), [t(15, 9), t(16, 18), false], 'Sunday only: the day before is added');
+  assert.deepEqual(fit(SS, { start: t(14, 9), end: t(14, 18) }, false), [t(14, 9), t(16, 18), false]);
+  assert.deepEqual(fit(SS, { start: t(10, 13), end: t(11, 1) }), [t(15, 13), t(16, 1), true], 'an end after midnight stays so');
+  assert.deepEqual(fit(days('22.05.2027'), event), [t(22, 8), t(22, 22), true]);
+  assert.equal(fit(days('cândva', 'every day'), event), null);
 });
 
 let base, server, db, cookie = '', ev;
@@ -80,6 +93,17 @@ test('shifts outside the event wait until the organizer makes it longer; bad inp
   assert.equal((await state()).event.end, t(16, 23));
   for (const bad of [null, { post: 'A', start: 5, end: 1, needed: 1 }, { post: 'A', start: t(15, 9), end: t(15, 10), needed: '2' }, { post: 'A', start: t(25, 9), end: t(25, 10), needed: 1 }]) assert.equal((await send([bad], { extend: true })).added, 0);
   assert.equal((await send([])).code, 400);
+});
+test('new dates for the event are saved only with the shifts, and never leave planned shifts outside', async () => {
+  const id = (await call('POST', '/api/events', { name: 'Monday', start: t(10, 9), end: t(10, 18) })).id, rows = read(TURE).ready, times = { start: t(15, 8), end: t(16, 22) };
+  const post = more => call('POST', `/api/events/${id}/shifts/import`, { rows, ...more }), ev2 = async () => (await call('GET', `/api/events/${id}/state`)).event;
+  assert.equal((await post()).added, 0);
+  assert.equal((await post({ times })).added, 2);
+  assert.equal((await ev2()).start, t(10, 9), 'a check changes nothing');
+  assert.equal((await post({ times, dryRun: false })).added, 2);
+  assert.deepEqual([(await ev2()).start, (await ev2()).end], [t(15, 8), t(16, 22)]);
+  assert.equal((await post({ times: { start: t(20, 8), end: t(21, 8) } })).code, 400);
+  assert.equal((await post({ times: 'x' })).code, 400);
 });
 test('cleaning up imports keeps people with a login, with shifts, confirmed or added by hand', async () => {
   const rows = ['plain', 'login', 'busy', 'confirmed'].map((n, i) => ({ line: i + 2, name: `Imported ${n}`, email: `${n}@example.test` }));

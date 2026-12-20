@@ -408,22 +408,25 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
   });
   // A list of shifts from a file (shared/shifts.js reads it in the browser). Posts that do not exist yet are made.
   route('POST', '/api/events/:id/shifts/import', c => {
-    const st = stateOf(c.p.id), { rows, dryRun, extend } = c.body, skipped = [], good = [];
+    const st = stateOf(c.p.id), { rows, dryRun, extend, times } = c.body, skipped = [], good = [];
+    // `times`: new dates the organizer agreed to, because the list has days this event does not have.
+    const ev = times ? range(times) : st.event;
+    need(!times || (ev.end - ev.start <= 130 * 24 * HOUR && st.shifts.every(s => s.start >= ev.start && s.end <= ev.end)), 'The shifts already planned must stay within the event');
     need(Array.isArray(rows) && rows.length, 'The file has no shifts to import');
     need(rows.length <= 500, 'Import at most 500 shifts at a time');
     const posts = new Map(st.posts.map(p => [plain(p.name), p.id])), fresh = new Map();
     const had = new Set(st.shifts.map(s => `${plain(pick(st.posts, s.postId).name)}|${s.start}|${s.end}`)), seen = new Set();
-    let already = 0, outside = 0, from = st.event.start, to = st.event.end;
+    let already = 0, outside = 0, from = ev.start, to = ev.end;
     for (const x of rows) {
       try {
         const post = str(x?.post, 'Post'), r = range(x), needed = count(x.needed), name = plain(post) || post, key = `${name}|${r.start}|${r.end}`;
         need(r.end - r.start <= 24 * HOUR, 'A shift can last up to 24 hours');
         // A shift may stick out of the event by some hours, and the event can then be made longer. More than a day is a wrong date.
-        need(r.start >= st.event.start - 24 * HOUR && r.end <= st.event.end + 24 * HOUR, 'Not on a day of this event');
+        need(r.start >= ev.start - 24 * HOUR && r.end <= ev.end + 24 * HOUR, 'Not on a day of this event');
         if (had.has(key)) { already++; throw new Fail(400, 'Already in the schedule'); }
         need(!seen.has(key), 'The same shift is in this file twice');
         seen.add(key);
-        if (r.start < st.event.start || r.end > st.event.end) {
+        if (r.start < ev.start || r.end > ev.end) {
           outside++; from = Math.min(from, r.start); to = Math.max(to, r.end);
           need(extend === true, 'Outside the event times');
         }
@@ -437,7 +440,11 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     const out = { added: good.length, already, skipped, outside, from, to, newPosts: [...fresh.values()] };
     if (dryRun !== false) return out;
     need(good.length, 'There are no new shifts to import', 409);
-    if (from < st.event.start || to > st.event.end) if (extend === true) db.run('UPDATE events SET start = ?, end = ? WHERE id = ?', from, to, st.event.id);
+    const next = extend === true ? [from, to] : [ev.start, ev.end];
+    if (next[0] !== st.event.start || next[1] !== st.event.end) {
+      db.run('UPDATE events SET start = ?, end = ? WHERE id = ?', ...next, st.event.id);
+      db.log(st.event.id, c.user.name, 'event', `changed the event times to ${span({ start: next[0], end: next[1] })}`);
+    }
     const postIds = [];
     for (const [key, name] of fresh) { const id = db.insert("INSERT INTO posts (event_id, name, location, notes) VALUES (?,?,'','')", st.event.id, name); posts.set(key, id); postIds.push(id); }
     const ids = good.map(s => db.insert('INSERT INTO shifts (post_id, start, end, needed) VALUES (?,?,?,?)', posts.get(s.post), s.start, s.end, s.needed));

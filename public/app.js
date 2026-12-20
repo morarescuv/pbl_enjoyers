@@ -2,7 +2,7 @@ import { $, html, api, clock, day, span, when, duration, toInput, fromInput, wit
 import { HOUR, MIN, EARLY, labelOf, shiftStatus, postStatus, byUrgency, buildAlerts, kindOfIncident, checkAssign, candidates, covers, phase, isPresent, isLate, isMissed, isUrgent, dueAt, assignedHours, unclear, toRate, replaceReasons, removable } from '/shared/rules.js';
 import { verified } from '/shared/rewards.js';
 import { decode, parseCsv, guessFields, toPeople, complete, looksLikePerson, FIELDS } from '/shared/csv.js';
-import { guessShiftFields, shiftsComplete, toShifts, SHIFT_FIELDS } from '/shared/shifts.js';
+import { guessShiftFields, shiftsComplete, toShifts, fitEvent, SHIFT_FIELDS } from '/shared/shifts.js';
 import { applyPage, herePage, passPage, remember } from './volunteer.js';
 import { icon } from './icons.js';
 import { scene, settle, thing } from './art.js';
@@ -694,14 +694,15 @@ function importShifts() {
     go.disabled = true; check = null; err.textContent = '';
     if (!shiftsComplete(fields)) { box.innerHTML = html`<p class="warn">${complete(guessFields(file.headers, file.rows)) ? 'This looks like a list of volunteers. Import it on the Volunteers page.' : 'Choose which columns hold the post, the start and the end.'}</p>`; return; }
     try {
-      const { ready, skipped } = toShifts(file.rows, fields, S.ev.event, use), none = { added: 0, already: 0, skipped: [], outside: 0, newPosts: [] };
-      const r = ready.length ? await api('POST', `/events/${eventId}/shifts/import`, { rows: ready, dryRun: true, extend }) : none;
+      const fit = fitEvent(file.rows, fields, S.ev.event, !S.ev.shifts.length), times = extend && fit ? { start: fit.start, end: fit.end } : undefined;
+      const { ready, skipped } = toShifts(file.rows, fields, times || S.ev.event, use), none = { added: 0, already: 0, skipped: [], outside: 0, newPosts: [] };
+      const r = ready.length ? await api('POST', `/events/${eventId}/shifts/import`, { rows: ready, dryRun: true, extend, times }) : none;
       if (me !== asked) return;
       const bad = [...skipped, ...r.skipped].sort((a, b) => a.line - b.line), other = bad.length - r.already;
-      check = { ready };
+      check = { ready, times };
       box.innerHTML = html`<p><b>${r.added || !r.already ? `${plural(r.added, 'shift')} will be added.` : 'Nothing new in this list.'}</b>${r.already ? ` ${plural(r.already, 'shift is', 'shifts are')} already in the schedule.` : ''}${other ? ` ${plural(other, 'shift')} will be skipped.` : ''}</p>
         ${r.newPosts.length ? html`<p class="hint">New posts: ${r.newPosts.join(', ')}.</p>` : ''}
-        ${r.outside ? html`<label class="check"><input type="checkbox" data-extend ${extend ? 'checked' : ''}><span>Make the event longer<span class="opt">${plural(r.outside, 'shift is', 'shifts are')} outside its times. New times: ${when(r.from, r.to)}</span></span></label>` : ''}
+        ${fit || r.outside ? html`<label class="check"><input type="checkbox" data-extend ${extend ? 'checked' : ''}><span>${fit?.move ? 'Move the event to the days in this list' : 'Make the event longer'}<span class="opt">${fit ? `This event is on ${when(S.ev.event.start, S.ev.event.end)}, but the list has other days.` : `${plural(r.outside, 'shift is', 'shifts are')} outside its times.`} New times: ${fit && !extend ? when(fit.start, fit.end) : when(r.from, r.to)}</span></span></label>` : ''}
         ${bad.length ? html`<details ${r.added ? '' : 'open'}><summary>See skipped shifts</summary><ul class="roster">${bad.map(s => html`<li><div class="who col"><b>Row ${s.line}${s.name ? `, ${s.name}` : ''}</b><span class="hint">${s.reason}</span></div></li>`)}</ul></details>` : ''}`;
       go.textContent = r.added ? `Import ${plural(r.added, 'shift')}` : 'Nothing to import';
       go.disabled = !r.added;
@@ -732,7 +733,7 @@ function importShifts() {
     if (!e.target.matches('[data-go]') || !check) return;
     e.target.disabled = true;
     try {
-      const r = await api('POST', `/events/${eventId}/shifts/import`, { rows: check.ready, dryRun: false, extend });
+      const r = await api('POST', `/events/${eventId}/shifts/import`, { rows: check.ready, dryRun: false, extend, times: check.times });
       d.close();
       await refresh();
       shiftsDone(r, eventId);
