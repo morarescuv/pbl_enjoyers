@@ -1,7 +1,8 @@
 import { $, html, api, clock, day, span, when, duration, toInput, fromInput, withTimes, toast, openDialog, ask, onSubmit, drawQr, copy, mark, face, gateArt, wireCrowd, cheer, passwordField, wirePassword, address, setBase } from './lib.js';
-import { HOUR, MIN, EARLY, labelOf, shiftStatus, postStatus, byUrgency, buildAlerts, kindOfIncident, checkAssign, candidates, covers, phase, isPresent, isLate, isMissed, isUrgent, dueAt, assignedHours, unclear, toRate, replaceReasons } from '/shared/rules.js';
+import { HOUR, MIN, EARLY, labelOf, shiftStatus, postStatus, byUrgency, buildAlerts, kindOfIncident, checkAssign, candidates, covers, phase, isPresent, isLate, isMissed, isUrgent, dueAt, assignedHours, unclear, toRate, replaceReasons, removable } from '/shared/rules.js';
 import { verified } from '/shared/rewards.js';
 import { decode, parseCsv, guessFields, toPeople, complete, looksLikePerson, FIELDS } from '/shared/csv.js';
+import { guessShiftFields, shiftsComplete, toShifts, SHIFT_FIELDS } from '/shared/shifts.js';
 import { applyPage, herePage, passPage, remember } from './volunteer.js';
 import { icon } from './icons.js';
 import { scene, settle, thing } from './art.js';
@@ -85,9 +86,10 @@ function roster(shift) {
 
 // ---- dashboard ----
 const empty = (name, title, text, action = '') => html`<section class="empty">${thing(name, 128)}<h1>${title}</h1><p>${text}</p>${action}</section>`;
+const setUp = () => html`<div class="row setup"><button class="primary big" data-act="new-post">${icon('plus')}Add a post</button><button class="big" data-act="import-shifts">${icon('upload')}Import shifts</button></div>`;
 function dashboard() {
   const now = Date.now(), { posts } = S.ev;
-  if (!posts.length) return empty('tent', 'Set up your first post', 'A post is a place that needs people, such as Registration or Parking.', html`<button class="primary big" data-act="new-post">${icon('plus')}Add a post</button>`);
+  if (!posts.length) return empty('tent', 'Set up your first post', 'A post is a place that needs people, such as Registration or Parking.', setUp());
   const rows = posts.map(post => ({ post, ...postStatus(post, S.ev, now) }));
   const live = rows.filter(r => r.now), cards = [...rows].sort((a, b) => !!b.now - !!a.now || byUrgency(a, b) || (a.focus?.shift.start ?? Infinity) - (b.focus?.shift.start ?? Infinity));
   const ahead = rows.filter(r => r.next).sort((a, b) => a.next.shift.start - b.next.shift.start || byUrgency(a.next, b.next));
@@ -99,7 +101,7 @@ function dashboard() {
   ${filledNews()}
   <div class="dash on-${tab}">
     <div class="seg" role="group" aria-label="What to show">${tabs.map(([k, l, n, tone]) => html`<button class="t-${k}" data-act="dash" data-id="${k}" aria-pressed="${tab === k}">${l}${n ? html`<span class="n ${{ red: 'alarm', yellow: 'heed' }[tone] || ''}">${n}<span class="sr">${{ now: ' to look at', next: ' people missing', posts: '' }[k]}</span></span>` : ''}</button>`)}</div>
-    <section class="d-posts" aria-labelledby="z-posts"><div class="head"><h2 id="z-posts">Posts<span class="count">${posts.length}</span></h2><button class="sm" data-act="new-post">${icon('plus', 18)}Add a post</button></div>
+    <section class="d-posts" aria-labelledby="z-posts"><div class="head"><h2 id="z-posts">Posts<span class="count">${posts.length}</span></h2><div class="row"><button class="sm quiet" data-act="import-shifts">${icon('upload', 18)}Import shifts</button><button class="sm" data-act="new-post">${icon('plus', 18)}Add a post</button></div></div>
       <div class="posts">${cards.map(postCard)}</div></section>
     <section class="d-now" aria-label="Current shift">${queue(problems, 'allAlerts', 'now') || html`<p class="calm good">${face(S.ev.event.name, 'happy')}${live.length ? 'All quiet. Nothing needs you right now.' : 'No shift is running.'}</p>`}
       <button class="sm quiet report" data-act="report">${icon('flag', 16)}Report a problem</button></section>
@@ -207,7 +209,7 @@ function postCard(r) {
 // A day calendar: time runs down, one column per post, one face per person. Names appear on hover and in the panel.
 function schedule() {
   const { event, posts, shifts, people } = S.ev, now = Date.now();
-  if (!posts.length) return empty('calendar', 'No posts to schedule yet', 'Add a post and its shifts first, then choose who works on them.', html`<button class="primary big" data-act="new-post">${icon('plus')}Add a post</button>`);
+  if (!posts.length) return empty('calendar', 'No posts to schedule yet', 'Add a post and its shifts first, then choose who works on them.', setUp());
   const { days, key } = eventDays(event, shifts, S.day, now);
   const all = onDay(shifts, key), gaps = all.filter(s => shiftStatus(s, S.ev.assignments, now).open), shown = S.only ? gaps : all;
   const cols = S.only ? posts.filter(p => gaps.some(s => s.postId === p.id)) : posts;
@@ -302,7 +304,7 @@ function volunteers() {
     .sort((a, b) => timesRank(a) - timesRank(b) || a.name.localeCompare(b.name));
   const groups = GROUPS.map(([k, label]) => [k, label, list.filter(p => p.status === k)]).filter(([, , ps]) => ps.length);
   const rate = toRate(S.ev).length, pend = list.filter(p => p.status === 'pending'), b = (act, i, label) => html`<button data-act="${act}">${icon(i, 18)}${label}</button>`;
-  return html`<div class="head page"><h1>Volunteers</h1><div class="row">${more('v-more', '', [event.applyOpen && b('copy-apply', 'copy', 'Copy application link'), b('import', 'upload', 'Import a list'), people.some(unconfirmed) && b('invite-list', 'download', 'Invitation links'), b('apply-open', event.applyOpen ? 'lock' : 'link', event.applyOpen ? 'Close applications' : 'Open applications')], { text: html`Invite${icon('chevron-down', 16)}` })}<button class="primary" data-act="new-person">${icon('user-plus', 18)}<span>Add<span class="wide-only"> a volunteer</span></span></button></div></div>
+  return html`<div class="head page"><h1>Volunteers</h1><div class="row">${more('v-more', '', [event.applyOpen && b('copy-apply', 'copy', 'Copy application link'), b('import', 'upload', 'Import a list'), people.some(unconfirmed) && b('invite-list', 'download', 'Invitation links'), b('apply-open', event.applyOpen ? 'lock' : 'link', event.applyOpen ? 'Close applications' : 'Open applications'), removable(S.ev).length && b('clear-import', 'trash-2', 'Remove imported')], { text: html`Invite${icon('chevron-down', 16)}` })}<button class="primary" data-act="new-person">${icon('user-plus', 18)}<span>Add<span class="wide-only"> a volunteer</span></span></button></div></div>
   <div class="tools"><div class="search">${icon('search', 18)}<input id="vq" type="search" aria-label="Search volunteers" placeholder="Search name, email or phone" value="${S.vq}" data-input="vq"></div>
     <div class="filters" role="group" aria-label="Show">${[['all', 'All', people.length], ['pending', 'To review', c('pending')], ['approved', 'Approved', c('approved')], ['declined', 'Declined', c('declined')], ['look', 'Needs a look', people.filter(needsLook).length], ['rate', 'To rate', rate]].filter(([k, , n]) => n || k === 'all' || k === S.vf).map(([k, l, n]) => html`<button class="f-${k}" data-act="vf" data-id="${k}" aria-pressed="${S.vf === k}"><b>${n}</b><span>${l}</span></button>`)}</div>
     ${S.vf === 'pending' && pend.length > 1 ? html`<button data-act="approve-all">${icon('check', 18)}Approve all ${pend.length}</button>` : ''}</div>
@@ -490,6 +492,15 @@ function inviteList(people, name) {
 }
 const timesLine = t => [t.ok && `${t.ok} read`, t.assumed && `${t.assumed} read with a guess`, t.needs_review && `${plural(t.needs_review, 'needs', 'need')} a look`, t.unread && `${t.unread} kept in their own words`].filter(Boolean).join(', ');
 
+/** A chosen file as { headers, rows }, or an error that says what to do. */
+async function readCsv(f) {
+  if (/\.(xlsx?|ods|numbers)$/i.test(f.name)) throw new Error('This is a spreadsheet file. Open it and save it as CSV, then choose the CSV.');
+  if (f.size > 2_000_000) throw new Error('This file is too large. The limit is 2 MB.');
+  const [head, ...rows] = parseCsv(decode(await f.arrayBuffer()));
+  if (!head || !rows.length) throw new Error('This file has no rows below the column names.');
+  return { headers: head.cells, rows };
+}
+
 function importDialog() {
   const eventId = S.ev.event.id;
   let file = null, fields = [], status = 'pending', check = null, asked = null, why = '', failed = 0, reading = '', notes = S.ev.event.aiNotes, saved = notes, open = !!notes, byAi = 0;
@@ -559,7 +570,7 @@ function importDialog() {
   const preview = async () => {
     const me = asked = {}, box = $('[data-check]', step), go = $('[data-go]', step);
     go.disabled = true; check = null; err.textContent = '';
-    if (!complete(fields)) { box.innerHTML = html`<p class="warn">${looksLikePerson(file.headers) ? 'The first row looks like a person, not like column names. Add a row with column names at the top of the file.' : 'Choose which columns hold the name and the email.'}</p>`; return; }
+    if (!complete(fields)) { box.innerHTML = html`<p class="warn">${looksLikePerson(file.headers) ? 'The first row looks like a person, not like column names. Add a row with column names at the top of the file.' : shiftsComplete(guessShiftFields(file.headers)) ? 'This looks like a list of shifts. Import it on the Dashboard, with “Import shifts”.' : 'Choose which columns hold the name and the email.'}</p>`; return; }
     try {
       if (fields.includes('availability')) await readAll(me, box);
       if (me !== asked) return;
@@ -599,12 +610,9 @@ function importDialog() {
       const f = t.files[0];
       if (!f) return;
       try {
-        if (/\.(xlsx?|ods|numbers)$/i.test(f.name)) throw new Error('This is a spreadsheet file. Open it and save it as CSV, then choose the CSV.');
-        if (f.size > 2_000_000) throw new Error('This file is too large. The limit is 2 MB.');
-        const [head, ...rows] = parseCsv(decode(await f.arrayBuffer()));
-        if (!head || !rows.length) throw new Error('This file has no rows below the column names.');
-        file = { headers: head.cells, rows };
-        fields = guessFields(head.cells, rows);
+        const read = await readCsv(f), { rows } = read;
+        file = read;
+        fields = guessFields(file.headers, rows);
         fixes = { emails: {}, same: [] };
         forget();
         await askColumns();
@@ -668,6 +676,80 @@ function importDone(r) {
       const u = await api('POST', `/events/${S.ev.event.id}/import/undo`, { batch: r.batch });
       d.close();
       toast(`${plural(u.removed, 'volunteer')} removed${u.kept ? `, ${u.kept} kept` : ''}`);
+      await refresh();
+    } catch (x) { $('.error', d).textContent = x.message; e.target.disabled = false; }
+  };
+}
+/** Shifts from a file: the same steps as for volunteers, but nothing in it needs the AI. */
+function importShifts() {
+  const eventId = S.ev.event.id;
+  let file = null, fields = [], use = 'min', extend = false, check = null, asked = null;
+  const d = openDialog(html`<button class="x" data-x aria-label="Close">${icon('x')}</button><h2>Import shifts</h2>
+    <label>CSV file<input type="file" accept=".csv,.tsv,.txt,text/csv"></label>
+    <p class="hint">One row per shift: day, start, end, post and how many people. Posts that do not exist yet are added.</p>
+    <p class="error" role="alert"></p><div data-step></div>`);
+  const step = $('[data-step]', d), err = $('.error', d);
+  const preview = async () => {
+    const me = asked = {}, box = $('[data-check]', step), go = $('[data-go]', step);
+    go.disabled = true; check = null; err.textContent = '';
+    if (!shiftsComplete(fields)) { box.innerHTML = html`<p class="warn">${complete(guessFields(file.headers, file.rows)) ? 'This looks like a list of volunteers. Import it on the Volunteers page.' : 'Choose which columns hold the post, the start and the end.'}</p>`; return; }
+    try {
+      const { ready, skipped } = toShifts(file.rows, fields, S.ev.event, use), none = { added: 0, already: 0, skipped: [], outside: 0, newPosts: [] };
+      const r = ready.length ? await api('POST', `/events/${eventId}/shifts/import`, { rows: ready, dryRun: true, extend }) : none;
+      if (me !== asked) return;
+      const bad = [...skipped, ...r.skipped].sort((a, b) => a.line - b.line), other = bad.length - r.already;
+      check = { ready };
+      box.innerHTML = html`<p><b>${r.added || !r.already ? `${plural(r.added, 'shift')} will be added.` : 'Nothing new in this list.'}</b>${r.already ? ` ${plural(r.already, 'shift is', 'shifts are')} already in the schedule.` : ''}${other ? ` ${plural(other, 'shift')} will be skipped.` : ''}</p>
+        ${r.newPosts.length ? html`<p class="hint">New posts: ${r.newPosts.join(', ')}.</p>` : ''}
+        ${r.outside ? html`<label class="check"><input type="checkbox" data-extend ${extend ? 'checked' : ''}><span>Make the event longer<span class="opt">${plural(r.outside, 'shift is', 'shifts are')} outside its times. New times: ${when(r.from, r.to)}</span></span></label>` : ''}
+        ${bad.length ? html`<details ${r.added ? '' : 'open'}><summary>See skipped shifts</summary><ul class="roster">${bad.map(s => html`<li><div class="who col"><b>Row ${s.line}${s.name ? `, ${s.name}` : ''}</b><span class="hint">${s.reason}</span></div></li>`)}</ul></details>` : ''}`;
+      go.textContent = r.added ? `Import ${plural(r.added, 'shift')}` : 'Nothing to import';
+      go.disabled = !r.added;
+    } catch (e) { if (me === asked) err.textContent = e.message; }
+  };
+  const draw = () => {
+    step.innerHTML = html`<h3>Columns</h3><ul class="roster map">${file.headers.map((h, i) => html`<li><label for="scol${i}">${h || `Column ${i + 1}`}</label>
+      <select id="scol${i}" data-col="${i}"><option value="">Do not import</option>${Object.entries(SHIFT_FIELDS).map(([k, l]) => html`<option value="${k}" ${fields[i] === k ? 'selected' : ''}>${l}</option>`)}</select></li>`)}</ul>
+      ${fields.includes('min') && fields.includes('max') ? html`<label>Places per shift<select data-use><option value="min" ${use === 'min' ? 'selected' : ''}>The minimum</option><option value="max" ${use === 'max' ? 'selected' : ''}>The maximum</option></select></label>` : ''}
+      <div data-check aria-live="polite"></div><div class="row end"><button class="primary" data-go disabled>Import</button></div>`;
+    preview();
+  };
+  $('[data-x]', d).onclick = () => d.close();
+  d.addEventListener('change', async e => {
+    const t = e.target;
+    if (t.type === 'file') {
+      file = null; asked = null; step.innerHTML = ''; err.textContent = '';
+      if (!t.files[0]) return;
+      try { file = await readCsv(t.files[0]); fields = guessShiftFields(file.headers); extend = false; draw(); } catch (x) { err.textContent = x.message; }
+    } else if (t.dataset.col) {
+      if (t.value) fields = fields.map(x => (x === t.value ? '' : x));
+      fields[t.dataset.col] = t.value;
+      draw();
+      $(`#${t.id}`, d).focus();
+    } else if (t.matches('[data-use]')) { use = t.value; preview(); } else if (t.matches('[data-extend]')) { extend = t.checked; preview(); }
+  });
+  d.addEventListener('click', async e => {
+    if (!e.target.matches('[data-go]') || !check) return;
+    e.target.disabled = true;
+    try {
+      const r = await api('POST', `/events/${eventId}/shifts/import`, { rows: check.ready, dryRun: false, extend });
+      d.close();
+      await refresh();
+      shiftsDone(r, eventId);
+    } catch (x) { err.textContent = x.message; e.target.disabled = false; }
+  });
+}
+function shiftsDone(r, eventId) {
+  const d = openDialog(html`<button class="x" data-x aria-label="Close">${icon('x')}</button><h2>${plural(r.added, 'shift')} imported</h2>
+    <p>They are in the schedule${r.newPosts.length ? `, with ${plural(r.newPosts.length, 'new post')}` : ''}.</p><p class="error" role="alert"></p>
+    <div class="row end"><button data-undo>${icon('undo-2', 18)}Undo this import</button><button class="primary" data-ok>Done</button></div>`, { cls: 'small' });
+  $('[data-x]', d).onclick = $('[data-ok]', d).onclick = () => d.close();
+  $('[data-undo]', d).onclick = async e => {
+    e.target.disabled = true;
+    try {
+      const u = await api('POST', `/events/${eventId}/shifts/import/undo`, { ids: r.ids, postIds: r.postIds });
+      d.close();
+      toast(`${plural(u.removed, 'shift')} removed${u.kept ? `, ${u.kept} kept because people are on them` : ''}`);
       await refresh();
     } catch (x) { $('.error', d).textContent = x.message; e.target.disabled = false; }
   };
@@ -770,6 +852,13 @@ const ACT = {
     await api('DELETE', `/events/${e.id}`); closeForms(); localStorage.removeItem('event'); location.href = '/'; return false;
   },
   import: () => { importDialog(); return false; },
+  'import-shifts': () => { importShifts(); return false; },
+  'clear-import': async () => {
+    const gone = removable(S.ev).length, stay = S.ev.people.length - gone;
+    if (!await ask(`Remove ${plural(gone, 'imported volunteer')}?`, `${stay ? `${plural(stay, 'person stays', 'people stay')}: everyone with a login, with shifts, added by hand, or who confirmed their details. ` : ''}This cannot be undone.`, `Remove ${gone}`, true)) return false;
+    const r = await api('POST', `/events/${S.ev.event.id}/import/clear`, { count: gone });
+    toast(`${plural(r.removed, 'volunteer')} removed`);
+  },
   'invite-list': () => { inviteList(S.ev.people.filter(unconfirmed), 'invitations-not-confirmed'); return false; },
   'new-person': () => { personForm(); return false; },
   'edit-person': id => { personForm(byId(S.ev.people, id)); return false; },

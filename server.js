@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { extname, join, sep } from 'node:path';
 import { openDb } from './db.js';
 import { FILL_MODES, plan, allOptions, pairKey } from './shared/planner.js';
-import { HOUR, EARLY, MIN, SOON, ON_TO_NEXT, URGENT_REASONS, INCIDENT_KINDS, kindOfIncident, checkAssign, candidates, findClash, replaceReasons, phase, covers, isPresent, dueAt, urgentShifts, deskCheck } from './shared/rules.js';
+import { HOUR, EARLY, MIN, SOON, ON_TO_NEXT, removable, URGENT_REASONS, INCIDENT_KINDS, kindOfIncident, checkAssign, candidates, findClash, replaceReasons, phase, covers, isPresent, dueAt, urgentShifts, deskCheck } from './shared/rules.js';
 import { progress, ranking, verified, SHOWCASE, STARS } from './shared/rewards.js';
 import { plain, looksLikePerson } from './shared/csv.js';
 import { cleanRows, phoneKey, sameName } from './shared/clean.js';
@@ -406,6 +406,54 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     }
     return { changed: st.event.id, created: made.length };
   });
+  // A list of shifts from a file (shared/shifts.js reads it in the browser). Posts that do not exist yet are made.
+  route('POST', '/api/events/:id/shifts/import', c => {
+    const st = stateOf(c.p.id), { rows, dryRun, extend } = c.body, skipped = [], good = [];
+    need(Array.isArray(rows) && rows.length, 'The file has no shifts to import');
+    need(rows.length <= 500, 'Import at most 500 shifts at a time');
+    const posts = new Map(st.posts.map(p => [plain(p.name), p.id])), fresh = new Map();
+    const had = new Set(st.shifts.map(s => `${plain(pick(st.posts, s.postId).name)}|${s.start}|${s.end}`)), seen = new Set();
+    let already = 0, outside = 0, from = st.event.start, to = st.event.end;
+    for (const x of rows) {
+      try {
+        const post = str(x?.post, 'Post'), r = range(x), needed = count(x.needed), name = plain(post) || post, key = `${name}|${r.start}|${r.end}`;
+        need(r.end - r.start <= 24 * HOUR, 'A shift can last up to 24 hours');
+        // A shift may stick out of the event by some hours, and the event can then be made longer. More than a day is a wrong date.
+        need(r.start >= st.event.start - 24 * HOUR && r.end <= st.event.end + 24 * HOUR, 'Not on a day of this event');
+        if (had.has(key)) { already++; throw new Fail(400, 'Already in the schedule'); }
+        need(!seen.has(key), 'The same shift is in this file twice');
+        seen.add(key);
+        if (r.start < st.event.start || r.end > st.event.end) {
+          outside++; from = Math.min(from, r.start); to = Math.max(to, r.end);
+          need(extend === true, 'Outside the event times');
+        }
+        if (!posts.has(name) && !fresh.has(name)) fresh.set(name, post);
+        good.push({ post: name, ...r, needed });
+      } catch (e) {
+        if (!(e instanceof Fail)) throw e;
+        skipped.push({ line: Number(x?.line) || 0, name: String(x?.post ?? '').slice(0, 120), reason: e.message });
+      }
+    }
+    const out = { added: good.length, already, skipped, outside, from, to, newPosts: [...fresh.values()] };
+    if (dryRun !== false) return out;
+    need(good.length, 'There are no new shifts to import', 409);
+    if (from < st.event.start || to > st.event.end) if (extend === true) db.run('UPDATE events SET start = ?, end = ? WHERE id = ?', from, to, st.event.id);
+    const postIds = [];
+    for (const [key, name] of fresh) { const id = db.insert("INSERT INTO posts (event_id, name, location, notes) VALUES (?,?,'','')", st.event.id, name); posts.set(key, id); postIds.push(id); }
+    const ids = good.map(s => db.insert('INSERT INTO shifts (post_id, start, end, needed) VALUES (?,?,?,?)', posts.get(s.post), s.start, s.end, s.needed));
+    db.log(st.event.id, c.user.name, 'shift', `imported ${ids.length} shift(s) from a file${postIds.length ? ` and added ${postIds.length} post(s)` : ''}`);
+    return { ...out, ids, postIds, changed: st.event.id };
+  });
+  // Undo: the shifts go, except those that already have people, and then the posts it made if nothing is left on them.
+  route('POST', '/api/events/:id/shifts/import/undo', c => {
+    const st = stateOf(c.p.id), list = v => new Set((Array.isArray(v) ? v : []).map(Number)), ids = list(c.body.ids), postIds = list(c.body.postIds);
+    const mine = st.shifts.filter(s => ids.has(s.id)), gone = new Set(mine.filter(s => !st.assignments.some(a => a.shiftId === s.id)).map(s => s.id));
+    need(mine.length, 'This import has already been undone', 404);
+    for (const id of gone) db.run('DELETE FROM shifts WHERE id = ?', id);
+    for (const p of st.posts) if (postIds.has(p.id) && !st.shifts.some(s => s.postId === p.id && !gone.has(s.id))) db.run('DELETE FROM posts WHERE id = ?', p.id);
+    db.log(st.event.id, c.user.name, 'shift', `undid an import: removed ${gone.size} shift(s)`);
+    return { removed: gone.size, kept: mine.length - gone.size, changed: st.event.id };
+  });
   /** New times for a shift. Automatic check-outs follow the new end: people are back at work, or checked out at the right time. */
   function setShift(st, shift, r, needed) {
     const now = Date.now(), next = { ...shift, ...r }, mine = st.assignments.filter(a => a.shiftId === shift.id), auto = mine.filter(a => a.autoOut);
@@ -580,6 +628,15 @@ export function createApp(db, { publicUrl = '', trustProxy = process.env.TRUST_P
     const kept = mine.length - gone.length;
     db.log(st.event.id, c.user.name, 'volunteer', `undid an import: removed ${gone.length} volunteer(s)${kept ? `, kept ${kept} who already have shifts or confirmed` : ''}`);
     return { removed: gone.length, kept, changed: st.event.id };
+  });
+  // Clean up every import at once. People with a login, with shifts or who confirmed their details always stay.
+  route('POST', '/api/events/:id/import/clear', c => {
+    const st = stateOf(c.p.id), gone = removable(st);
+    need(gone.length, 'There are no imported volunteers to remove', 404);
+    need(c.body.count === gone.length, 'The list has changed meanwhile. Look at the new number and try again.', 409);
+    for (const p of gone) db.run('DELETE FROM people WHERE id = ?', p.id);
+    db.log(st.event.id, c.user.name, 'volunteer', `removed ${gone.length} imported volunteer(s) without a login or shifts`);
+    return { removed: gone.length, changed: st.event.id };
   });
   route('PATCH', '/api/people/:id', c => {
     const { st, person } = ofPerson(c.p.id), v = personBody(c.body, st);

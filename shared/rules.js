@@ -201,6 +201,11 @@ export function checkAssign(state, person, shift, now, ignoreId = null) {
 export const pairKey = (personId, shiftId) => `pair:${personId}:${shiftId}`;
 /** Imported availability is in the person's own words, so someone has to read it until times are set. */
 export const unclear = p => !!p.availText && !p.availSlots?.length && p.availStart == null && p.availEnd == null;
+/** Imported volunteers that a clean-up may remove: no login, no shifts, and they never confirmed their details. */
+export const removable = state => {
+  const busy = new Set(state.assignments.map(a => a.personId));
+  return state.people.filter(p => (p.importBatch || p.availText) && !p.hasLogin && !p.confirmedAt && !busy.has(p.id));
+};
 /** Times read from what they wrote, where the reader had to fill something in, and nobody has confirmed them. */
 export const guessed = p => p.availStatus === 'assumed' && !!p.availSlots?.length;
 
